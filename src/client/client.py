@@ -93,7 +93,7 @@ class Client:
         self,
         sock: socket.socket,
         articles: Iterable[dict[str, Any]],
-    ) -> None:
+    ) -> int:
 
         sent = 0
         logger.info("Started uploading articles")
@@ -108,6 +108,7 @@ class Client:
 
         self._send_end_of_input(sock)
         logger.info("Upload complete: %d articles acknowledged", sent)
+        return sent
 
     def _write_result(
         self, message: ResultMessage, output_file: TextIO, count: int
@@ -189,5 +190,8 @@ class Client:
         logger.info("Connecting to gateway at %s:%d", self.host, self.port)
         with self._connect() as sock:
             logger.info("Connected; reading articles from %s", input_file)
-            self.send_articles(sock, iter_article_records(input_file))
+            sent = self.send_articles(sock, iter_article_records(input_file))
+            if sent == 0:
+                logger.info("No articles read; skipping result collection")
+                return
             self.receive_results(sock, output_dir, started_at=started_at)

@@ -99,108 +99,107 @@ class TestClientGateway(unittest.TestCase):
             "url": "https://example.com",
         }
 
-        for articles in ([article], []):
-            with self.subTest(articles=articles), TemporaryDirectory() as output_dir:
-                messaging = FakeMessaging()
-                errors = []
+        articles = [article]
+        with TemporaryDirectory() as output_dir:
+            messaging = FakeMessaging()
+            errors = []
 
-                client_socket, gateway_socket = socket.socketpair()
-                client_socket.settimeout(3)
-                gateway_socket.settimeout(3)
+            client_socket, gateway_socket = socket.socketpair()
+            client_socket.settimeout(3)
+            gateway_socket.settimeout(3)
 
-                def gateway():
-                    with gateway_socket:
-                        try:
-                            handle_client(
-                                gateway_socket, lambda _: messaging, threading.Event()
-                            )
-                        except Exception as error:
-                            errors.append(error)
-
-                thread = threading.Thread(target=gateway, daemon=True)
-                thread.start()
-
-                try:
-                    with (
-                        client_socket,
-                        patch(
-                            "client.client.iter_article_records",
-                            return_value=iter(articles),
-                        ),
-                        patch(
-                            "client.client.socket.create_connection",
-                            return_value=client_socket,
-                        ),
-                    ):
-                        Client("gateway", 5000).run(
-                            "fixture.parquet",
-                            output_dir,
+            def gateway():
+                with gateway_socket:
+                    try:
+                        handle_client(
+                            gateway_socket, lambda _: messaging, threading.Event()
                         )
-                finally:
-                    client_socket.close()
-                    thread.join(4)
+                    except Exception as error:
+                        errors.append(error)
 
-                self.assertFalse(thread.is_alive())
-                self.assertEqual(errors, [])
-                self.assertTrue(messaging.closed)
-                self.assertTrue(messaging.consumption_stopped)
-                self.assertEqual(len(messaging.acks), 6)
-                self.assertEqual(messaging.nacks, [])
+            thread = threading.Thread(target=gateway, daemon=True)
+            thread.start()
 
-                for query_id in range(1, 6):
-                    lines = (
-                        (Path(output_dir) / f"query{query_id}.jsonl")
-                        .read_text()
-                        .splitlines()
-                    )
-                    self.assertEqual(
-                        [json.loads(line) for line in lines],
-                        [{"word": "système"}] if query_id == 3 else [],
-                    )
-
-                self.assertEqual(
-                    len(messaging.published),
-                    len(articles) + 1,
-                )
-
-                end = messaging.published[-1]
-                self.assertIsInstance(end, RoutedInputEndMessage)
-                self.assertTrue(end.execution_id)
-                self.assertEqual(
-                    end.reply_queue,
-                    messaging.result_queue_name,
-                )
-                self.assertEqual(
-                    end.message_id,
-                    build_message_id(
-                        execution_id=end.execution_id,
-                        producer_id="gateway",
-                        operation="input_end",
-                        identity={"article_count": len(articles)},
+            try:
+                with (
+                    client_socket,
+                    patch(
+                        "client.client.iter_article_records",
+                        return_value=iter(articles),
                     ),
+                    patch(
+                        "client.client.socket.create_connection",
+                        return_value=client_socket,
+                    ),
+                ):
+                    Client("gateway", 5000).run(
+                        "fixture.parquet",
+                        output_dir,
+                    )
+            finally:
+                client_socket.close()
+                thread.join(4)
+
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(errors, [])
+            self.assertTrue(messaging.closed)
+            self.assertTrue(messaging.consumption_stopped)
+            self.assertEqual(len(messaging.acks), 6)
+            self.assertEqual(messaging.nacks, [])
+
+            for query_id in range(1, 6):
+                lines = (
+                    (Path(output_dir) / f"query{query_id}.jsonl")
+                    .read_text()
+                    .splitlines()
+                )
+                self.assertEqual(
+                    [json.loads(line) for line in lines],
+                    [{"word": "système"}] if query_id == 3 else [],
                 )
 
-                if articles:
-                    sent = messaging.published[0]
-                    self.assertIsInstance(sent, RoutedArticleMessage)
-                    self.assertEqual(
-                        sent.execution_id,
-                        end.execution_id,
-                    )
-                    self.assertEqual(
-                        sent.reply_queue,
-                        messaging.result_queue_name,
-                    )
-                    self.assertEqual(sent.article, article)
-                    self.assertEqual(
-                        sent.message_id,
-                        build_message_id(
-                            execution_id=sent.execution_id,
-                            producer_id="gateway",
-                            operation="article",
-                            identity={"sequence": 0},
-                        ),
-                    )
+            self.assertEqual(
+                len(messaging.published),
+                len(articles) + 1,
+            )
+
+            end = messaging.published[-1]
+            self.assertIsInstance(end, RoutedInputEndMessage)
+            self.assertTrue(end.execution_id)
+            self.assertEqual(
+                end.reply_queue,
+                messaging.result_queue_name,
+            )
+            self.assertEqual(
+                end.message_id,
+                build_message_id(
+                    execution_id=end.execution_id,
+                    producer_id="gateway",
+                    operation="input_end",
+                    identity={"article_count": len(articles)},
+                ),
+            )
+
+            sent = messaging.published[0]
+            self.assertIsInstance(sent, RoutedArticleMessage)
+            self.assertEqual(
+                sent.execution_id,
+                end.execution_id,
+            )
+            self.assertEqual(
+                sent.reply_queue,
+                messaging.result_queue_name,
+            )
+            self.assertEqual(sent.article, article)
+            self.assertEqual(
+                sent.message_id,
+                build_message_id(
+                    execution_id=sent.execution_id,
+                    producer_id="gateway",
+                    operation="article",
+                    identity={"sequence": 0},
+                ),
+            )
 
     def test_disconnect_during_upload_ends_input_without_waiting_for_results(self):
         messaging = FakeMessaging()

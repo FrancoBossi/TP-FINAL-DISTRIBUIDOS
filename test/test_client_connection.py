@@ -2,9 +2,27 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 from client.client import Client
+from common.message_protocol.message import AckMessage, InputEndMessage
 
 
 class TestClientConnection(unittest.TestCase):
+    @patch("client.client.iter_article_records", return_value=iter(()))
+    @patch("client.client.Client.receive_results")
+    @patch("client.client.recv_msg", return_value=AckMessage())
+    @patch("client.client.send_msg")
+    @patch("client.client.Client._connect")
+    def test_empty_input_finishes_upload_and_skips_results(
+        self, connect, send, recv, receive_results, articles
+    ):
+        Client("gateway", 5000).run("input.parquet")
+
+        sock = connect.return_value.__enter__.return_value
+        articles.assert_called_once_with("input.parquet")
+        send.assert_called_once_with(sock, InputEndMessage())
+        recv.assert_called_once_with(sock)
+        receive_results.assert_not_called()
+        connect.return_value.__exit__.assert_called_once()
+
     @patch("client.client.time.sleep")
     @patch("client.client.socket.create_connection")
     def test_connects_without_sleeping_when_gateway_is_ready(self, connect, sleep):
