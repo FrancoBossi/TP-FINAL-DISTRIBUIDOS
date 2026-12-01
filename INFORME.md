@@ -147,6 +147,22 @@ antes de que Gateway confirme el consumo del mensaje en RabbitMQ.
 
 ![Actividad UML del recorrido de un artículo en Query 2](docs/diagramas/actividades/Actividad-Flujo-Q2.png)
 
+Los siguientes diagramas extienden la vista de actividades al hito de
+tolerancia a fallos. El primero detalla cómo un consumidor durable aplica cada
+mensaje: comprueba la inbox, actualiza el estado y registra sus salidas en la
+outbox mediante una transición atómica. También muestra la recuperación tras un
+reinicio y la reentrega sin reaplicar efectos.
+
+![Actividad UML de inbox, estado y outbox](docs/diagramas/actividades/Actividad-Inbox-Estado-Outbox.png)
+
+El segundo muestra el cierre distribuido de una ejecución exitosa o fallida.
+ResultSink conserva las órdenes pendientes antes de hacer fan-out; cada réplica
+persiste un tombstone antes de eliminar su estado y confirma el cleanup al
+terminar. Los mensajes tardíos se descartan para evitar recrear datos ya
+eliminados.
+
+![Actividad UML de cleanup distribuido](docs/diagramas/actividades/Actividad-Cleanup-Ejecucion.png)
+
 
 #### Vista de procesos - Secuencia
 
@@ -157,6 +173,20 @@ los componentes y réplicas de Q1-Q5, mientras las flechas explicitan dónde se
 producen las confirmaciones que aplican contrapresión y preservan la entrega.
 
 ![Secuencia completa de una ejecución](docs/diagramas/secuencia/Secuencia-Ejecucion-Completa.png)
+
+La elección del coordinador y la reposición de procesos se representan en una
+secuencia independiente. Se observan los mensajes Bully, el avance del epoch,
+la detección activa `PING/PONG`, la confirmación de una sospecha y el uso de
+Docker exclusivamente como actuador de reinicio.
+
+![Secuencia UML de elección Bully y reinicio](docs/diagramas/secuencia/Secuencia-Bully-Reinicio.png)
+
+La siguiente secuencia complementa la ejecución completa en el límite externo.
+Muestra cómo el `result_id` estable permite que el cliente descarte una
+redelivery después de perderse el ACK TCP: el resultado no se escribe dos veces
+y el ACK se vuelve a enviar.
+
+![Secuencia UML de entrega exactly-once al cliente](docs/diagramas/secuencia/Secuencia-Exactly-Once-Cliente.png)
 
 
 #### Vista de escenarios - Robustez

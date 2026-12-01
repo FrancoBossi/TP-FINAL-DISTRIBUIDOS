@@ -3,7 +3,7 @@
     <mxGraphModel dx="1400" dy="1000" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1300" pageHeight="1250" math="0" shadow="0">
       <root>
         <mxCell id="0"/><mxCell id="1" parent="0"/>
-        <mxCell id="title" parent="1" value="&lt;b&gt;Actividad UML: aplicacion durable con inbox + estado + outbox&lt;/b&gt;" style="text;html=1;fontSize=24;fontFamily=Helvetica;align=center;" vertex="1"><mxGeometry x="300" y="20" width="700" height="50" as="geometry"/></mxCell>
+        <mxCell id="title" parent="1" value="&lt;b&gt;Aplicacion durable con inbox + estado + outbox&lt;/b&gt;" style="text;html=1;fontSize=24;fontFamily=Helvetica;align=center;" vertex="1"><mxGeometry x="300" y="20" width="700" height="50" as="geometry"/></mxCell>
         <mxCell id="laneRabbit" parent="1" value="&lt;b&gt;RabbitMQ&lt;/b&gt;" style="swimlane;horizontal=1;startSize=40;rounded=1;html=1;fillColor=#fff7ed;swimlaneFillColor=#ffffff;strokeColor=#ea580c;fontSize=18;" vertex="1"><mxGeometry x="40" y="90" width="280" height="1080" as="geometry"/></mxCell>
         <mxCell id="delivery" parent="laneRabbit" value="Entrega DATA/CONTROL&lt;br&gt;delivery_tag fisico" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffedd5;strokeColor=#ea580c;fontSize=16;" vertex="1"><mxGeometry x="40" y="70" width="200" height="70" as="geometry"/></mxCell>
         <mxCell id="publish" parent="laneRabbit" value="Recibe publicaciones&lt;br&gt;publisher confirms" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffedd5;strokeColor=#ea580c;fontSize=16;" vertex="1"><mxGeometry x="40" y="610" width="200" height="80" as="geometry"/></mxCell>
