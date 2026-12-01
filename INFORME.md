@@ -10,7 +10,9 @@ El diseño separa tres etapas de evolución:
 
 1. **Pipeline funcional:** una réplica por componente y finales simples para validar las cinco consultas de punta a punta.
 2. **Escalabilidad, dentro de este mismo TP:** múltiples réplicas, protocolo de control, `PARTITION_END`, barreras, clientes concurrentes y graceful shutdown completo.
-3. **Tolerancia a fallos, en el TP posterior.**
+3. **Tolerancia a fallos:** identidades deterministas, persistencia local con
+   inbox/outbox, limpieza distribuida, inyección automatizada de fallas y tres
+   FailureManagers con elección Bully y reposición automática de procesos.
 
 ---
 
@@ -28,6 +30,14 @@ El sistema recibe artículos de Wikipedia en francés e inglés y genera cinco s
 
 Cada cliente realiza una única ejecución. Distintos clientes deben poder ejecutarse concurrentemente y sin compartir estado accidentalmente. Cuando una ejecución termina o se aborta, sus recursos temporales deben limpiarse eventualmente.
 
+Además, el sistema debe tolerar caídas abruptas de workers, componentes stateful,
+ResultSink y FailureManagers sin perder ni duplicar resultados lógicos. Los
+procesos caídos deben ser detectados mediante comunicación entre los
+FailureManagers —no consultando el estado de Docker— y reiniciados
+automáticamente. La elección del FailureManager líder se resuelve mediante un
+algoritmo de consenso propio. Gateway y RabbitMQ quedan excluidos del conjunto de
+fallas, y no se consideran particiones de red.
+
 ### 2.2 Requerimientos no funcionales
 
 - Procesar la entrada y entregar la salida como streams, sin cargar el dataset ni los resultados completos en memoria.
@@ -41,6 +51,10 @@ Cada cliente realiza una única ejecución. Distintos clientes deben poder ejecu
 - Responder ordenadamente a `SIGTERM`.
 - Comparar automáticamente la salida distribuida con una ejecución serial de referencia.
 - Propagar solamente las columnas necesarias a cada etapa.
+- Inyectar fallas de forma automática, reproducible y configurable durante una ejecución real.
+- Mantener al menos un FailureManager vivo durante las corridas automáticas para que exista un proceso capaz de recuperar al resto.
+- Comparar el rendimiento con y sin tolerancia habilitada y documentar el costo de recuperación ante distintas frecuencias de falla.
+- Mantener actualizadas las vistas de arquitectura y demostrar la liberación de recursos cuando un cliente se desconecta.
 
 ---
 
@@ -344,8 +358,8 @@ Gateway utiliza la posición secuencial del artículo dentro de la conexión par
 calcular su `message_id` determinista. El primer artículo usa secuencia cero. El
 ID de `INPUT_END` se deriva de la cantidad total publicada. Estas secuencias son
 estado efímero de la sesión y no se transmiten como campos separados; solamente
-viaja el ID resultante. InputBatcher ya exige y deserializa esa identidad, aunque
-la deduplicación durable se incorporará con su inbox.
+viaja el ID resultante. InputBatcher exige esa identidad y la utiliza en su inbox
+durable para deduplicar redeliveries.
 
 La conexión tiene entonces dos fases. Primero el cliente envía artículos y Gateway los publica en RabbitMQ. Después de `INPUT_END`, el flujo se invierte: Gateway recibe los resultados producidos por el sistema distribuido y los transmite al cliente. Por cada resultado, espera el ACK por TCP del cliente antes de ejecutar el ACK de consumo en RabbitMQ.
 
@@ -663,15 +677,15 @@ cae en el modelo evaluado. La ausencia de `exclusive` y `auto_delete` permite qu
 el broker vivo retenga controles durante la caída de un consumidor. Se verificó
 con RabbitMQ real que, después de cerrar la conexión que declaró una cola, un
 control publicado sin consumidor queda pendiente y una conexión nueva lo recupera
-al redeclarar el mismo nombre. La prueba integral de reinicio de cada proceso se
-realizará junto con la recuperación de su barrera local.
+al redeclarar el mismo nombre. Las pruebas integrales de reinicio verifican además
+la recuperación de la barrera local de cada proceso stateful.
 
 La confirmación del control también respeta el límite de aplicación. El thread que
 consume el exchange conserva la entrega sin ACK mientras el thread principal
 realiza el fence de DATA y ejecuta el callback del controller. Solo después de que
 ese callback termina se envía el ACK desde el thread dueño de la conexión Pika. Si
 el callback falla o comienza el shutdown antes de aplicarlo, se envía NACK con
-reencolado. La posible pérdida del ACK posterior al efecto se tolerará mediante la
+reencolado. La posible pérdida del ACK posterior al efecto se tolera mediante la
 inbox y la outbox durable de cada etapa.
 
 ### 12.4 Publisher confirms, ACK, NACK y prefetch
@@ -827,7 +841,7 @@ Docker Compose contiene:
 - Until2020Filter réplicas 0, 1 y 2.
 - Q1EnglishFilter réplicas 0, 1 y 2.
 - Q2BiographyFilter réplicas 0, 1 y 2.
-- ImageFetcher réplicas 0, 1 y 2.
+- ImageFetcher réplicas 0 y 1.
 - WordExtractor réplicas 0, 1 y 2.
 - Q3WordProjector réplicas 0, 1 y 2; Q3WordAggregator particiones 0, 1 y 2.
 - Q4Q5WordProjector réplicas 0, 1 y 2.
@@ -835,10 +849,19 @@ Docker Compose contiene:
 - Q5DateRouter réplicas 0, 1 y 2.
 - Q5StatsWorker, Q5AverageReducer y Q5Comparator particiones 0, 1 y 2.
 - ResultSink como instancia única.
+- FailureManager instancias 0, 1 y 2.
 - Client bajo el profile `client`.
 - Herramientas cAdvisor, Prometheus y Grafana bajo el profile opcional `monitoring`.
 
 Cada componente funcional posee su Dockerfile y se comunica por nombre de servicio dentro de la red de Compose. RabbitMQ expone 5672 para AMQP y 15672 para administración. Los tres Q5Comparators montan el volumen nombrado `q5_candidate_buffer` en `/var/lib/q5-candidates` y utilizan subdirectorios separados por partición.
+
+Cada réplica stateful monta un volumen independiente en `/state`, y cada
+FailureManager conserva allí su estado de elección. Los procesos supervisados
+exponen un endpoint TCP de salud en el puerto interno 7000. Solamente los tres
+FailureManagers, entre los componentes funcionales, montan el socket de Docker:
+lo usan para reiniciar procesos después de haber detectado la caída mediante
+PING/PONG. Gateway se mantiene deliberadamente mínimo y, al igual que RabbitMQ,
+permanece activo durante las pruebas de fallos.
 
 ### 16.2 Despliegue objetivo
 
@@ -938,8 +961,7 @@ etapa anterior.
 
 Los IDs se calculan con SHA-256 sobre una representación JSON canónica, con versión
 y dominio explícitos. El prefijo `m1` corresponde a mensajes y `r1` a resultados.
-No se hashea el mensaje serializado completo: modificar metadata no relacionada o
-el orden de los campos JSON no debe cambiar la identidad lógica.
+No se hashea el mensaje serializado completo.
 
 La fuente concreta depende de la operación:
 
@@ -1036,7 +1058,7 @@ por entrada son proporcionales al artículo, no al tamaño acumulado del batch. 
 trade-off es mantener un `fsync` por artículo para no confirmar datos volátiles y
 reproducir el journal durante el reinicio. Agrupar esos commits reduciría I/O, pero
 debilitaría la semántica actual del ACK y no se adoptó. El benchmark de tolerancia
-debe medir el beneficio y el tiempo adicional de recuperación.
+cuantifica el costo de esta decisión y el tiempo adicional de recuperación.
 
 Preprocessor permanece deliberadamente stateless. La normalización de un batch es
 determinista y puede repetirse ante una redelivery; escribir un snapshot por batch
@@ -1171,7 +1193,7 @@ salida comprometida antes de publicarse y un fan-out de Q5 confirmado solamente 
 uno de sus destinos. En todos los casos el reinicio drena la outbox sin volver a
 aplicar la entrada. El cliente prueba también la deduplicación por `result_id`.
 
-La suite completa pasa con 463 tests, y la configuración de Compose, lint, formato
+La suite completa contiene 467 tests, y la configuración de Compose, lint, formato
 y `git diff --check` son válidos. Se validó la recuperación de datos punta a punta:
 durante una ejecución de 300 artículos se enviaron `SIGKILL` simultáneos a todas las
 réplicas del pipeline y a ResultSink, dejando Gateway y RabbitMQ activos. Después
@@ -1209,9 +1231,9 @@ coincidieron con la referencia y pasaron la auditoría de cleanup. Cada una conf
 al menos un `SIGKILL`; ResultSink y FailureManager soportaron dos por corrida, y el
 caso simultáneo derribó ambos workers en el mismo ciclo. La matriz usa una caída
 confirmada como criterio de cobertura. El barrido de intervalos mantiene dos ciclos
-como mínimo porque su objetivo distinto es medir la frecuencia tolerada. Resta
-repetir el benchmark de performance sin fallas sobre el dataset comparable al
-baseline.
+como mínimo porque su objetivo distinto es medir la frecuencia tolerada. El
+benchmark de performance sin fallas sobre el dataset comparable al baseline se
+documenta en la sección 22.5.
 
 El barrido de frecuencia se ejecutó después sobre 50.000 artículos, con seed 42 y
 targets mixtos `input-batcher-0`, `query-router-0`, `result-sink` y
@@ -1285,7 +1307,7 @@ dos coordinadores que actúen sobre grupos aislados. A cambio, el diseño mantie
 Gateway mínimo y evita incorporar un segundo mecanismo de votación que no aporta
 información adicional sobre la salud directa de un proceso.
 
-El 26/11/2026 se validó la topología completa con Docker. Bully eligió inicialmente
+Se validó la topología completa con Docker. Bully eligió inicialmente
 al nodo 2 para el epoch 1. Se mataron simultáneamente los nodos 2 y 1 y el worker
 `q1-0`. El nodo 0 fue el único supervisor restante, ganó el epoch 2 y reinició los
 tres containers. Cuando el nodo 2 regresó, ganó el epoch 3 y el nodo 0 dejó de
@@ -1338,7 +1360,7 @@ El monitoreo no participa del flujo funcional y su caída no debe impedir el pro
 | Reducers replicados por ejecución | Singleton global | Diferentes clientes se reducen en paralelo | Una ejecución individual converge en un reducer lógico |
 | CandidateBuffer de aplicación | Dejar candidatos Q5 sin ACK en RabbitMQ | Evita usar la MOM como base de datos y libera el flujo | Requiere ciclo de vida y almacenamiento temporal propios |
 | Heartbeat AMQP deshabilitado | Heartbeat de 60 s o publisher activo en segundo plano | Evita que Pika cierre conexiones publicadoras sanas pero inactivas mientras otra conexión bloqueante consume | Una partición de red puede detectarse más tarde; la reconexión queda para tolerancia a fallos |
-| Colas no durables en este hito | Durabilidad completa inmediata | Separa escalabilidad de tolerancia a fallos | Un reinicio del broker pierde trabajo |
+| Colas RabbitMQ no durables con broker excluido de fallas | Persistir mensajes y soportar la caída del broker | El broker permanece vivo según el modelo acordado; las colas estables retienen mensajes durante la caída de consumidores | Una caída de RabbitMQ pierde trabajo y queda fuera del alcance |
 | Monitoreo opcional | Siempre activo o inexistente | Permite medir sin agregar dependencia funcional | La demo debe iniciarlo explícitamente si se quiere mostrar |
 
 ---
@@ -1381,7 +1403,7 @@ Se descartó mantener JSON en ambos tramos porque eso obligaba al cliente a cons
 
 ### 22.2 Evidencia disponible al corte
 
-- La suite local completa pasa con 466 tests.
+- La suite local completa contiene 467 tests.
 - Las pruebas de tolerancia reconstruyen estado durable de InputBatcher, QueryRouter,
   Q3WordAggregator, Q5AverageReducer y ResultSink; incluyen caída antes de publicar,
   barrera incompleta, fan-out parcialmente confirmado y redelivery al cliente.
@@ -1527,11 +1549,11 @@ ocultarla dentro de una única medición.
 
 Los artefactos completos quedaron en
 `benchmarks/results/20261115-202022-44636953cf1f/` y se excluyen de Git por su
-tamaño; el informe conserva los valores necesarios para la entrega. Al finalizar
-la implementación se repetirá el mismo procedimiento con tolerancia habilitada y
-sin fallas. El overhead temporal se calculará como
+tamaño; el informe conserva los valores necesarios para la entrega. El mismo
+procedimiento se repitió con tolerancia habilitada y sin fallas, como se documenta
+en la sección 22.5. El overhead temporal se calculó como
 `(tiempo_tolerante - tiempo_base) / tiempo_base * 100`; las corridas con Chaos se
-reportarán por separado para medir el costo de recuperación.
+reportan por separado para medir el costo de recuperación.
 
 ### 22.4 Smoke de la instrumentación del benchmark
 
@@ -1552,10 +1574,10 @@ respectivamente 52, 0, 0, 20 y 590 registros.
 
 Se reconstruyó el tamaño de cada una de las nueve generaciones del journal a
 partir de los mensajes serializados. De los 1.200 artículos, 1.192 se
-escribieron en el journal y ocho dispararon un checkpoint de batch. La comparación de overhead
-requiere repetir las tres corridas con el dataset y la configuración del
-baseline de la sección 22.3. La matriz y el barrido de intervalos requieren
-evidencia de elección, reinicio y recuperación automática.
+escribieron en el journal y ocho dispararon un checkpoint de batch. La comparación
+comparable de overhead se completó con el dataset y la configuración del baseline
+en la sección 22.5. La matriz y el barrido de intervalos descriptos en la sección
+18.5 aportan evidencia de elección, reinicio y recuperación automática.
 
 ### 22.5 Benchmark final con tolerancia habilitada y sin fallas
 
@@ -1621,40 +1643,6 @@ Los artefactos quedaron en:
 
 ---
 
-## 23. Plan de demo
-
-La demo final deberá ensayarse y ser reproducible. El recorrido previsto es:
-
-1. Preparar la muestra Parquet.
-2. Ejecutar la referencia serial.
-3. Levantar el sistema distribuido con Docker Compose.
-4. Mostrar múltiples containers y, si corresponde, varias réplicas.
-5. Ejecutar uno o más clientes.
-6. Observar resultados progresivos y métricas.
-7. Esperar los cinco `QUERY_END`.
-8. Ejecutar la comparación automática.
-9. Demostrar igualdad de los cinco archivos.
-10. Enviar SIGTERM y mostrar el cierre ordenado.
-11. Explicar con los diagramas dónde se encuentra el estado y cómo se completan las barreras.
-
-Para ensayar tolerancia a fallos cuando esté integrado el bloque 5:
-
-1. Generar la referencia serial para el mismo Parquet y ejecutar el benchmark
-   con intervalos de cinco segundos, una seed fija y un proyecto Compose
-   dedicado. Ejecutar primero la matriz representativa.
-2. En otra terminal, seguir `run-01/chaos.jsonl` con
-   `uv run python -m scripts.chaos monitor --follow <ruta-al-log>`. Identificar el
-   servicio afectado y el instante de la inyección.
-3. En los logs de FailureManager, seguir la detección, la elección Bully cuando
-   corresponde, la decisión de reinicio y el retorno del servicio.
-4. Revisar en `run.json` la comparación Q1–Q5 y el resultado de cleanup.
-   Conservar `chaos.jsonl`, `client.log`, `compose.log`, `metrics.jsonl` y
-   `summary.json` junto a la configuración de la corrida.
-5. Ejecutar aparte la desconexión de un cliente y verificar el cierre de sus
-   recursos. Completar el barrido de intervalos y la comparación con el baseline.
-
----
-
 ## 24. Invariantes arquitectónicos
 
 1. Todos los artículos y `INPUT_END` de una ejecución llegan a la misma partición de InputBatcher.
@@ -1697,7 +1685,7 @@ Para ensayar tolerancia a fallos cuando esté integrado el bloque 5:
 
 ---
 
-## 27. Registro de decisiones confirmadas con nuestro corrector
+## 26. Registro de decisiones confirmadas con nuestro corrector
 
 | Tema | Decisión |
 |---|---|
@@ -1707,4 +1695,12 @@ Para ensayar tolerancia a fallos cuando esté integrado el bloque 5:
 | Serialización externa | El cliente envía un protocolo binario; Gateway construye después los mensajes JSON internos. |
 | JSON interno | Puede mantenerse en RabbitMQ para estabilizar e inspeccionar los contratos del DAG. |
 | Escalabilidad | Múltiples réplicas, control y barreras pertenecen a este hito, no al de tolerancia. |
-| Tolerancia a fallos | Persistencia, recuperación e idempotencia se profundizan en el hito posterior. |
+| Consenso | La elección de líder mediante Bully es suficiente: los FailureManagers consensúan quién coordina la recuperación. |
+| Detección | La disponibilidad se determina mediante comunicación con los procesos, no consultando Docker. |
+| Modelo de fallas | Se permiten caídas simultáneas; no se consideran particiones de red. Todos los nodos pueden acceder a los FailureManagers. |
+| Infraestructura excluida | Gateway y RabbitMQ permanecen activos durante la demo; por eso Gateway debe realizar el mínimo trabajo posible. |
+| FailureManagers | Pueden caer, pero el Chaos Monkey debe dejar al menos uno vivo para recuperar a los demás. |
+| Cliente | No cae durante la corrida completa; se demuestra por separado que una desconexión libera sus recursos. |
+| Persistencia | La escritura a disco es suficiente para conservar el estado necesario. |
+| Docker | Se utiliza para reiniciar procesos, nunca como mecanismo de detección de caídas. |
+| Frecuencia de fallas | Se comienza con una falla cada cinco segundos y se mide experimentalmente el límite tolerado. |
