@@ -8,7 +8,7 @@ from threading import Event
 from time import monotonic
 
 from common.execution_id import execution_deadline, new_execution_id
-from common.message_identity import build_message_id
+from common.message_identity import build_message_id, build_sequenced_message_id
 from common.message_protocol.external import (
     QUERY_IDS,
     apply_socket_deadline,
@@ -75,11 +75,11 @@ def forward_message(
                 article=article,
                 execution_id=execution_id,
                 reply_queue=messaging.result_queue_name,
-                message_id=build_message_id(
+                message_id=build_sequenced_message_id(
                     execution_id=execution_id,
                     producer_id="gateway",
                     operation="article",
-                    identity={"sequence": published},
+                    first=published,
                 ),
             )
         case ArticleMessage():

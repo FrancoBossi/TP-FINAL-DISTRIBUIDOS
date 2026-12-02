@@ -109,7 +109,15 @@ class Q4Q5WordProjectorController:
 
     def _project_batch(self, message: TokenizedArticleBatchMessage) -> None:
         q4_batch, q5_batch = project_batch(message)
-        by_queue: dict[str, list[str]] = {}
+        # Empty batches are intentional: every partition observes every input
+        # range and can therefore advance a bounded cumulative inbox.
+        by_queue: dict[str, list[str]] = {
+            queue: []
+            for queue in (
+                f"{self._router.queue_prefix}.{partition}"
+                for partition in range(self._router.partition_count)
+            )
+        }
         for word in q4_batch.words:
             key = json.dumps([message.execution_id, word], ensure_ascii=False)
             by_queue.setdefault(self._router.queue_for(key), []).append(word)
@@ -129,8 +137,7 @@ class Q4Q5WordProjectorController:
                     ),
                 ),
             )
-        if q5_batch.articles:
-            self._messaging.publish_q5(q5_batch)
+        self._messaging.publish_q5(q5_batch)
 
     def process_control_message(self, message: Message) -> None:
         if self._durable_barrier is not None:

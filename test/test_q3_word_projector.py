@@ -65,18 +65,23 @@ class TestQ3WordProjector(unittest.TestCase):
             {queue: batch.message_id for queue, batch in repeated.items()},
         )
 
-    def test_no_candidates_produce_no_batches(self):
+    def test_no_candidates_produce_empty_progress_for_every_partition(self):
         for articles in (
             [],
             [{"language": "fr", "words": []}],
             [{"language": "es", "words": ["hola"]}],
         ):
-            self.assertEqual(
-                {},
-                project_batch(
-                    TokenizedArticleBatchMessage(articles, "run", "reply"), self.router
-                ),
+            batches = project_batch(
+                TokenizedArticleBatchMessage(articles, "run", "reply"), self.router
             )
+            self.assertEqual(
+                {
+                    f"q3_word_aggregator.input.{partition}"
+                    for partition in range(self.router.partition_count)
+                },
+                set(batches),
+            )
+            self.assertTrue(all(not batch.presences for batch in batches.values()))
 
     def test_controller_publishes_before_ack_and_broadcasts_input_end(self):
         messaging, ack, nack = Mock(), Mock(), Mock()

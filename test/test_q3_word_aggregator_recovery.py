@@ -3,8 +3,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
+from common.message_identity import build_sequenced_message_id
 from common.message_protocol.message import Q3WordPresenceBatchMessage, ResultMessage
-from common.persistence import PersistenceLayout
+from common.persistence import AtomicJsonStore, PersistenceLayout
 from q3.word_aggregator.controller import Q3WordAggregatorController
 
 
@@ -54,6 +55,31 @@ class TestQ3WordAggregatorRecovery(unittest.TestCase):
         self._controller(recovered_messaging).start()
         recovered_messaging.publish.assert_called_once()
         recovered_messaging.start_consuming.assert_called_once()
+
+    def test_many_batches_keep_only_a_cumulative_inbox_frontier(self):
+        controller = self._controller(Mock())
+        for sequence in range(200):
+            controller.process_message(
+                Q3WordPresenceBatchMessage(
+                    [],
+                    "execution-1",
+                    "results.execution-1",
+                    build_sequenced_message_id(
+                        execution_id="execution-1",
+                        producer_id="q3_word_projector",
+                        operation="word_presence_batch",
+                        first=sequence,
+                        identity={"destination": "q3_word_aggregator.input.0"},
+                    ),
+                ),
+                Mock(),
+                Mock(),
+            )
+
+        document = AtomicJsonStore(self.layout.state_path("execution-1")).load()
+        self.assertEqual([], document["inbox"]["ids"])
+        stream = next(iter(document["inbox"]["streams"].values()))
+        self.assertEqual({"through": 199, "pending": []}, stream)
 
 
 if __name__ == "__main__":

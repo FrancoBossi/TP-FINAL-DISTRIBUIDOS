@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from client.client import Client
-from common.message_identity import build_message_id
+from common.message_identity import build_message_id, build_sequenced_message_id
 from common.message_protocol.message import (
     AckMessage,
     ArticleMessage,
@@ -193,11 +193,11 @@ class TestClientGateway(unittest.TestCase):
             self.assertEqual(sent.article, article)
             self.assertEqual(
                 sent.message_id,
-                build_message_id(
+                build_sequenced_message_id(
                     execution_id=sent.execution_id,
                     producer_id="gateway",
                     operation="article",
-                    identity={"sequence": 0},
+                    first=0,
                 ),
             )
 

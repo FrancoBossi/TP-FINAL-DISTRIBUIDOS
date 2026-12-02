@@ -97,12 +97,8 @@ class Q5DateRouterController:
             match message:
                 case Q5ArticleWordCountBatchMessage():
                     historical_batch, candidate_batch = route_batch(message)
-
-                    if historical_batch.word_counts:
-                        self._publish_historical(historical_batch)
-
-                    if candidate_batch.articles:
-                        self._publish_candidates(candidate_batch)
+                    self._publish_historical(historical_batch)
+                    self._publish_candidates(candidate_batch)
 
                 case PartitionEndMessage():
                     self._validate_projector_end(message)
@@ -178,7 +174,15 @@ class Q5DateRouterController:
         if self._candidate_router is None:
             self._messaging.publish_candidates(message)
             return
-        by_queue: dict[str, list[dict]] = {}
+        # Preserve a contiguous range stream per comparator partition. A batch
+        # with no candidates is still progress and is cheap to apply.
+        by_queue: dict[str, list[dict]] = {
+            queue: []
+            for queue in (
+                f"{self._candidate_router.queue_prefix}.{partition}"
+                for partition in range(self._candidate_router.partition_count)
+            )
+        }
         for article in message.articles:
             key = json.dumps(
                 [message.execution_id, article["article_id"]],

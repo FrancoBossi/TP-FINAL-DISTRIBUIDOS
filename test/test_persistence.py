@@ -5,10 +5,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from common.message_identity import build_sequenced_message_id
 from common.message_protocol.message import PartitionEndMessage
 from common.persistence import (
     AtomicJsonStore,
     DurableExecutionStore,
+    InboxCapacityError,
     PendingOutput,
     PersistenceCorruptionError,
     PersistenceLayout,
@@ -159,6 +161,15 @@ class DurableExecutionStoreTest(unittest.TestCase):
             ),
         )
 
+    def _sequenced(self, first: int, last: int | None = None) -> str:
+        return build_sequenced_message_id(
+            execution_id="execution-123",
+            producer_id="source",
+            operation="batch",
+            first=first,
+            last=last,
+        )
+
     def test_commits_inbox_state_and_outbox_as_one_recoverable_document(self):
         output = self._output()
 
@@ -191,6 +202,35 @@ class DurableExecutionStoreTest(unittest.TestCase):
         self.assertFalse(applied)
         self.assertEqual({"count": 1}, self.store.state)
         self.assertEqual((original,), self.store.pending_outputs)
+
+    def test_sequenced_inbox_is_constant_after_many_contiguous_messages(self):
+        for sequence in range(1000):
+            self.assertTrue(self.store.apply(self._sequenced(sequence), {}, []))
+
+        persisted = self.atomic_store.load()["inbox"]
+        self.assertEqual([], persisted["ids"])
+        self.assertEqual(1, len(persisted["streams"]))
+        stream = next(iter(persisted["streams"].values()))
+        self.assertEqual(999, stream["through"])
+        self.assertEqual([], stream["pending"])
+        self.assertTrue(self.store.has_applied(self._sequenced(0)))
+        self.assertTrue(self.store.has_applied(self._sequenced(999)))
+
+    def test_out_of_order_ranges_merge_into_the_cumulative_frontier(self):
+        self.store.apply(self._sequenced(2, 3), {}, [])
+        self.store.apply(self._sequenced(0, 1), {}, [])
+
+        stream = next(iter(self.atomic_store.load()["inbox"]["streams"].values()))
+        self.assertEqual({"through": 3, "pending": []}, stream)
+
+    def test_receive_window_has_a_fixed_limit(self):
+        for sequence in range(1, self.store.MAX_PENDING_RANGES * 2, 2):
+            self.store.apply(self._sequenced(sequence), {}, [])
+
+        with self.assertRaises(InboxCapacityError):
+            self.store.apply(
+                self._sequenced(self.store.MAX_PENDING_RANGES * 2 + 1), {}, []
+            )
 
     def test_confirm_removes_only_the_published_destination_and_survives_restart(self):
         first = self._output("branch-a.input")

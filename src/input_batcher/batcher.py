@@ -3,7 +3,11 @@ import logging
 from collections.abc import Mapping
 from typing import Any, Optional
 
-from common.message_identity import build_message_id
+from common.message_identity import (
+    build_message_id,
+    build_sequenced_message_id,
+    parse_message_sequence,
+)
 from common.message_protocol.message import (
     ArticleBatchMessage,
     Message,
@@ -91,7 +95,9 @@ class BatchAccumulator:
                     articles=[],
                     execution_id=message.execution_id,
                     reply_queue=message.reply_queue,
-                    message_id=self._build_message_id(message.execution_id, []),
+                    message_id=self._envelope_message_id(
+                        message.execution_id, message.message_id
+                    ),
                 ).serialize()
             )
         else:
@@ -202,7 +208,9 @@ class BatchAccumulator:
                 articles=[],
                 execution_id=execution_id,
                 reply_queue=decoded.reply_queue,
-                message_id=self._build_message_id(execution_id, []),
+                message_id=self._envelope_message_id(
+                    execution_id, source_message_ids[0]
+                ),
             ).serialize()
         )
         if envelope_size != expected_envelope_size:
@@ -234,9 +242,47 @@ class BatchAccumulator:
         execution_id: str,
         source_message_ids: list[str],
     ) -> str:
+        if source_message_ids:
+            sequences = [
+                parse_message_sequence(message_id) for message_id in source_message_ids
+            ]
+            if all(sequence is not None for sequence in sequences):
+                typed_sequences = [sequence for sequence in sequences if sequence]
+                stream = typed_sequences[0].stream
+                if any(sequence.stream != stream for sequence in typed_sequences):
+                    raise ValueError(
+                        "InputBatcher source IDs belong to different streams"
+                    )
+                for previous, current in zip(
+                    typed_sequences, typed_sequences[1:], strict=False
+                ):
+                    if current.first != previous.last + 1:
+                        raise ValueError(
+                            "InputBatcher source sequence is not contiguous"
+                        )
+                return build_sequenced_message_id(
+                    execution_id=execution_id,
+                    producer_id=f"input_batcher:{self.partition_id}",
+                    operation="article_batch",
+                    first=typed_sequences[0].first,
+                    last=typed_sequences[-1].last,
+                )
+
         return build_message_id(
             execution_id=execution_id,
             producer_id=f"input_batcher:{self.partition_id}",
             operation="article_batch",
             identity={"source_message_ids": source_message_ids},
         )
+
+    def _envelope_message_id(self, execution_id: str, source_message_id: str) -> str:
+        sequence = parse_message_sequence(source_message_id)
+        if sequence is not None:
+            return build_sequenced_message_id(
+                execution_id=execution_id,
+                producer_id=f"input_batcher:{self.partition_id}",
+                operation="article_batch",
+                first=0,
+                last=0,
+            )
+        return self._build_message_id(execution_id, [])

@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from common.execution_cleanup import ExecutionCleanup
+from common.message_identity import parse_message_sequence
 from common.message_protocol.message import (
     ArticleBatchMessage,
     ExecutionCleanupMessage,
@@ -101,8 +102,15 @@ class InputBatcherController:
             generation = execution.generation + 1
             checkpoint_state = self._batcher.export_state(execution_id)
             checkpoint_state["journal_generation"] = generation
-            execution.checkpoint.apply(
-                message.message_id,
+            checkpoint_ids = [*execution.journal.message_ids, message.message_id]
+            checkpoint_ids.sort(
+                key=lambda message_id: (
+                    (sequence := parse_message_sequence(message_id)) is None,
+                    sequence.first if sequence is not None else message_id,
+                )
+            )
+            execution.checkpoint.apply_many(
+                checkpoint_ids,
                 checkpoint_state,
                 [
                     PendingOutput.from_message(self._output_destination, output)

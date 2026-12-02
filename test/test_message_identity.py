@@ -1,7 +1,13 @@
 import re
 import unittest
 
-from common.message_identity import build_message_id, build_result_id
+from common.message_identity import (
+    build_message_id,
+    build_result_id,
+    build_sequenced_message_id,
+    derive_message_id,
+    parse_message_sequence,
+)
 
 
 class MessageIdentityTest(unittest.TestCase):
@@ -43,6 +49,29 @@ class MessageIdentityTest(unittest.TestCase):
         )
 
         self.assertNotEqual(first, second)
+
+    def test_sequenced_identity_preserves_range_across_transformations(self):
+        source = build_sequenced_message_id(
+            execution_id="execution-1",
+            producer_id="gateway",
+            operation="article",
+            first=10,
+            last=19,
+        )
+        derived = derive_message_id(
+            execution_id="execution-1",
+            input_message_id=source,
+            producer_id="projector",
+            operation="partition_batch",
+            identity={"destination": "partition.2"},
+        )
+
+        source_sequence = parse_message_sequence(source)
+        derived_sequence = parse_message_sequence(derived)
+        self.assertIsNotNone(source_sequence)
+        self.assertIsNotNone(derived_sequence)
+        self.assertEqual((10, 19), (derived_sequence.first, derived_sequence.last))
+        self.assertNotEqual(source_sequence.stream, derived_sequence.stream)
 
     def test_unicode_identity_is_supported(self):
         first = build_message_id(
