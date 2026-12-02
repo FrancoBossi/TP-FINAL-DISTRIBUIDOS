@@ -19,11 +19,8 @@ class Q5ComparatorConfig:
     output_queue: str = field(
         default_factory=lambda: os.environ.get("OUTPUT_QUEUE", "result_sink.input")
     )
-    buffer_directory: str = field(
-        default_factory=lambda: os.environ.get(
-            "Q5_BUFFER_DIRECTORY",
-            "/tmp/q5-candidates",
-        )
+    buffer_directory: str | None = field(
+        default_factory=lambda: os.environ.get("Q5_BUFFER_DIRECTORY")
     )
     partition_id: int = field(
         default_factory=lambda: int(os.environ.get("PARTITION_ID", "0"))

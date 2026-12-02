@@ -1,7 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from common.message_protocol.message import (
     ExecutionCleanupMessage,
@@ -11,7 +11,11 @@ from common.message_protocol.message import (
     QueryPartitionEndMessage,
     ResultMessage,
 )
-from common.persistence import PersistenceLayout
+from common.persistence import (
+    AtomicJsonStore,
+    PersistenceCorruptionError,
+    PersistenceLayout,
+)
 from q5.comparator.buffer import CandidateBuffer
 from q5.comparator.controller import Q5ComparatorController
 
@@ -22,7 +26,8 @@ class TestQ5ComparatorRecovery(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
         self.layout = PersistenceLayout(root / "state", "q5_comparator", 0)
-        self.buffer = CandidateBuffer(root / "candidates")
+        self.candidate_directory = root / "candidates"
+        self.buffer = CandidateBuffer(self.candidate_directory)
 
     def _controller(self, messaging):
         return Q5ComparatorController(
@@ -106,6 +111,129 @@ class TestQ5ComparatorRecovery(unittest.TestCase):
         self.assertIsInstance(published[0], ResultMessage)
         self.assertIsInstance(published[1], QueryPartitionEndMessage)
         self.assertEqual(list(self.buffer.iterate("execution-1")), [])
+
+    def test_retries_discard_uncommitted_batch_and_deduplicate_committed_batch(self):
+        message = Q5CandidateBatchMessage(
+            [{"article_id": "a", "url": "https://a/é", "word_count": 5}],
+            "execution-1",
+            "results.execution-1",
+            "candidate-batch",
+        )
+        controller = self._controller(Mock())
+        ack, nack = Mock(), Mock()
+        with patch.object(
+            AtomicJsonStore, "save", side_effect=OSError("commit failed")
+        ):
+            with self.assertRaises(OSError):
+                controller.process_message(message, ack, nack)
+        ack.assert_not_called()
+        nack.assert_called_once()
+        self.assertEqual(
+            list(self.buffer.iterate(message.execution_id)), message.articles
+        )
+
+        controller.process_message(message, ack, nack)
+        controller.process_message(message, ack, nack)
+
+        self.assertEqual(ack.call_count, 2)
+        self.assertEqual(
+            list(self.buffer.iterate(message.execution_id)), message.articles
+        )
+
+    def test_restart_truncates_partial_line_beyond_committed_offset(self):
+        message = Q5CandidateBatchMessage(
+            [{"article_id": "a", "url": "https://a/é", "word_count": 5}],
+            "execution-1",
+            "results.execution-1",
+            "candidate-batch",
+        )
+        self._controller(Mock()).process_message(message, Mock(), Mock())
+        path = next(self.candidate_directory.glob("*.jsonl"))
+        committed_data = path.read_bytes()
+        with path.open("ab") as file:
+            file.write(b'{"url":"\xc3')
+
+        messaging = Mock()
+        restarted = self._controller(messaging)
+        restarted.start()
+        self.assertEqual(path.read_bytes(), committed_data)
+        restarted.process_message(
+            Q5AverageMessage(3, "execution-1", "results.execution-1", "average"),
+            Mock(),
+            Mock(),
+        )
+        messaging.publish.assert_called_once()
+        self.assertFalse(path.exists())
+
+    def test_retry_reopens_state_if_commit_raises_after_replacing_it(self):
+        message = Q5CandidateBatchMessage(
+            [{"article_id": "a", "url": "https://a", "word_count": 5}],
+            "execution-1",
+            "results.execution-1",
+            "candidate-batch",
+        )
+        controller = self._controller(Mock())
+        with patch(
+            "common.persistence.fsync_directory", side_effect=OSError("sync failed")
+        ):
+            with self.assertRaises(OSError):
+                controller.process_message(message, Mock(), Mock())
+        self.assertTrue(self.layout.state_path(message.execution_id).exists())
+
+        ack = Mock()
+        controller.process_message(message, ack, Mock())
+        ack.assert_called_once()
+        self.assertEqual(
+            list(self.buffer.iterate(message.execution_id)), message.articles
+        )
+
+    def test_restart_reports_missing_committed_bytes(self):
+        message = Q5CandidateBatchMessage(
+            [{"article_id": "a", "url": "https://a", "word_count": 5}],
+            "execution-1",
+            "results.execution-1",
+            "candidate-batch",
+        )
+        self._controller(Mock()).process_message(message, Mock(), Mock())
+        next(self.candidate_directory.glob("*.jsonl")).write_bytes(b"")
+
+        with self.assertRaises(PersistenceCorruptionError):
+            self._controller(Mock()).start()
+
+    def test_distinct_articles_with_the_same_url_share_result_id(self):
+        messaging = Mock()
+        controller = self._controller(messaging)
+        controller.process_message(
+            Q5AverageMessage(
+                3,
+                "execution-1",
+                "results.execution-1",
+                "average",
+            ),
+            Mock(),
+            Mock(),
+        )
+        for article_id, word_count in (("article-a", 5), ("article-b", 7)):
+            controller.process_message(
+                Q5CandidateBatchMessage(
+                    [
+                        {
+                            "article_id": article_id,
+                            "url": "https://same-url",
+                            "word_count": word_count,
+                        }
+                    ],
+                    "execution-1",
+                    "results.execution-1",
+                    f"candidate-batch-{article_id}",
+                ),
+                Mock(),
+                Mock(),
+            )
+
+        published = [call.args[0] for call in messaging.publish.call_args_list]
+        self.assertEqual(len(published), 2)
+        self.assertEqual(published[0].result_id, published[1].result_id)
 
 
 if __name__ == "__main__":
