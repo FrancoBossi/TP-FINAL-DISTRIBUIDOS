@@ -583,7 +583,7 @@ average = global_sum / global_count
 
 Los parciales de una ejecución se enrutan hacia uno de tres AverageReducers físicos. El reducer lógico espera los finales de los tres StatsWorkers y luego difunde `Q5AverageMessage` a las tres colas de comparadores, porque una ejecución puede tener candidatos en las tres particiones.
 
-Los candidatos pueden llegar antes que el promedio. No se mantienen sin ACK de consumo dentro de RabbitMQ porque eso usaría la MOM como base de datos y limitaría el flujo. Cada comparator ejecuta ese ACK después de incorporarlos a un `CandidateBuffer` de la aplicación, separado por ejecución. La implementación utiliza un archivo JSONL append-only por `execution_id`, cuyo nombre se deriva mediante SHA-256. Cada una de las tres particiones usa un subdirectorio propio de `/var/lib/q5-candidates`, respaldado por el volumen Docker `q5_candidate_buffer`, y recorre los archivos línea por línea para evitar memoria ilimitada.
+Los candidatos pueden llegar antes que el promedio. Mantenerlos sin ACK en RabbitMQ usaría la MOM como almacenamiento y limitaría el flujo. Cada comparator confirma el lote después de su commit durable, descrito en la sección 18.2. El `CandidateBuffer` usa un archivo JSONL por `execution_id`, con un nombre derivado mediante SHA-256. En Compose, cada partición tiene su propio montaje persistente en `/state` y guarda los candidatos en `/state/candidates`.
 
 El comparator mantiene una máquina de estados con:
 
@@ -594,7 +594,7 @@ candidate_input_closed
 buffer
 ```
 
-Antes del promedio persiste candidatos; después del promedio compara directamente los nuevos y drena los anteriores. Cada comparator finaliza cuando conoce el promedio, recibió los finales de los tres DateRouters y no quedan candidatos pendientes. En ese momento publica su `QUERY_PARTITION_END` y elimina el archivo temporal. ResultSink espera los tres comparators antes de publicar el único `QUERY_END` de Q5. La comparación es estricta: `word_count > average`.
+Antes del promedio, el comparator persiste los candidatos. Al recibirlo, recorre el tramo confirmado del JSONL línea por línea, guarda los resultados en el outbox y elimina el archivo después del commit. Los lotes posteriores se comparan directamente. Cada comparator emite su `QUERY_PARTITION_END` cuando conoce el promedio y recibió los finales de los tres DateRouters. ResultSink espera los tres comparators antes de publicar el único `QUERY_END` de Q5. Un candidato califica si `word_count > average`.
 
 ---
 
@@ -1100,6 +1100,21 @@ cantidad; Q5AverageReducer guarda los parciales y una copia del promedio por col
 de Comparator; Q5Comparator combina su buffer JSONL de candidatos con un snapshot
 que contiene promedio, finales, completitud e inbox/outbox.
 
+En Q5Comparator, `candidate_offset` indica cuántos bytes del JSONL están
+confirmados. Antes de registrar un lote en el inbox, el comparator agrega sus
+líneas al archivo y ejecuta `fsync`. Si es la primera escritura, también
+sincroniza el directorio. El reemplazo atómico del snapshot confirma la nueva
+posición junto con el inbox, el estado y el outbox. Agregar un lote requiere
+escribir solo sus líneas, sin recorrer el archivo completo.
+
+Al reiniciar o reintentar una escritura, el comparator trunca cualquier dato
+posterior a la posición confirmada, incluidas líneas parciales. El inbox
+deduplica los lotes cuyo commit ya se completó. Si el archivo es más corto que
+la posición confirmada, la recuperación informa corrupción. El commit del
+promedio guarda los resultados pendientes en el outbox y vuelve la posición a
+cero antes de borrar el archivo. Si el proceso cae antes de borrarlo, la
+recuperación completa el borrado y publica las salidas pendientes.
+
 ResultSink utiliza el store para su inbox de controles, las barreras de Q1-Q5 y la
 outbox de los cierres que genera. Los resultados finales se reenvían con publisher
 confirm sin incorporarlos al snapshot: una redelivery conserva `result_id` y se
@@ -1221,6 +1236,31 @@ derivado de la seed. Registra el schedule, los servicios seleccionados, los
 saltos y la confirmación de Compose. Excluye Gateway, RabbitMQ y el cliente. El
 runner compara Q1–Q5 con la referencia serial, aísla los volúmenes de cada corrida
 y audita estado, tombstones, buffers y colas antes de bajar Compose.
+
+#### Prueba dirigida del buffer de Q5
+
+En una ejecución nueva, elegir una partición cuyo JSONL esté creciendo antes
+de que reciba el promedio. Por ejemplo, para `q5-comparator-0` en el proyecto
+`wikipedia-benchmark`, usar una ruta de log nueva:
+
+```bash
+python3 scripts/chaos_monkey.py \
+  --project-name wikipedia-benchmark --target q5-comparator-0 \
+  --seed 42 --interval 0.5 --max-failures 10 \
+  --log /tmp/q5-buffer-chaos.jsonl
+```
+
+La ventana crítica está entre el retorno de `append_durable()` y la llamada
+a `store.apply()`. Para alcanzarla de forma controlada, agregar una pausa
+temporal entre ambas operaciones y verificar que el log de Chaos Monkey
+registre el `SIGKILL` durante esa pausa. Al reiniciar, comprobar que el tramo
+sin commit se descarta, que el lote reenviado se incorpora una sola vez y que
+los resultados de Q5 coinciden con una ejecución sin fallas. Una corrida
+exitosa con intervalos fijos solo demuestra que se alcanzó esa ventana si se
+observó el punto de la caída. La recuperación de una línea parcial se cubre
+por separado en `test/test_q5_comparator_recovery.py`.
+
+#### Validación integral
 
 La validación end-to-end detectó además una diferencia entre container iniciado y
 aplicación lista. Compose sólo tenía healthcheck propio para RabbitMQ, de modo que

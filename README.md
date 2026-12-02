@@ -1965,7 +1965,7 @@ make down
 | `PARTITION_COUNT` | Q5AverageReducer | `1` en Python; `3` en Compose | Cantidad de StatsWorkers esperados por ejecución |
 | `INPUT_QUEUE` | Q5Comparator | `q5_comparator.input.<partition>` | Candidatos asignados, finales y promedio difundido |
 | `OUTPUT_QUEUE` | Q5Comparator | `result_sink.input` | Resultados y final de partición de Q5 |
-| `Q5_BUFFER_DIRECTORY` | Q5Comparator | `/tmp/q5-candidates` | Directorio del buffer JSONL; Compose asigna `/var/lib/q5-candidates/<partition>` |
+| `Q5_BUFFER_DIRECTORY` | Q5Comparator | `${STATE_ROOT}/q5_comparator/partition-<id>/candidates` | Directorio del buffer JSONL en almacenamiento persistente. Compose asigna `/state/candidates`. |
 | `INPUT_FILE` | Client | `datasets/wikipedia_sample.parquet` | Dataset de entrada |
 | `OUTPUT_DIR` | Client | `output/distributed` | Directorio de resultados |
 | `LOG_LEVEL` | Todos los procesos | `INFO` | Nivel de logging |
