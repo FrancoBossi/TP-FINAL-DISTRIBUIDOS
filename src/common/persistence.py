@@ -21,6 +21,14 @@ class InboxCapacityError(RuntimeError):
     """The fixed receive window cannot accept more out-of-order work."""
 
 
+def fsync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 @dataclass(frozen=True)
 class PendingOutput:
     destination: str
@@ -186,7 +194,7 @@ class AtomicJsonStore:
                 os.fsync(temporary.fileno())
 
             os.replace(self._temporary_path, self.path)
-            self._fsync_directory()
+            fsync_directory(self.path.parent)
         except BaseException:
             self._temporary_path.unlink(missing_ok=True)
             raise
@@ -200,13 +208,6 @@ class AtomicJsonStore:
             raise PersistenceCorruptionError(
                 f"Cannot discard incomplete state write {self._temporary_path}"
             ) from error
-
-    def _fsync_directory(self) -> None:
-        descriptor = os.open(self.path.parent, os.O_RDONLY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
 
 
 class DurableExecutionStore:
