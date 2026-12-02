@@ -28,7 +28,13 @@ def main() -> int:
             config.output_queue,
         ),
     )
-    candidate_buffer = CandidateBuffer(config.buffer_directory)
+    buffer_directory = config.buffer_directory or (
+        config.state_root
+        / "q5_comparator"
+        / f"partition-{config.partition_id}"
+        / "candidates"
+    )
+    candidate_buffer = CandidateBuffer(buffer_directory)
     controller = Q5ComparatorController(
         messaging,
         candidate_buffer,
@@ -43,7 +49,7 @@ def main() -> int:
     logger.info(
         "Q5Comparator consuming from %s with buffer in %s",
         config.input_queue,
-        config.buffer_directory,
+        buffer_directory,
     )
 
     try:

@@ -21,6 +21,7 @@ from common.persistence import (
     PendingOutput,
     PersistenceCorruptionError,
     PersistenceLayout,
+    fsync_directory,
 )
 from q5.comparator.buffer import CandidateBuffer
 from q5.comparator.messaging import Ack, Nack, Q5ComparatorMessaging
@@ -114,8 +115,10 @@ class Q5ComparatorController:
             clear_buffer = False
             if isinstance(message, Q5CandidateBatchMessage):
                 if not state["average_received"]:
-                    self._candidate_buffer.append(
-                        message.execution_id, message.articles
+                    state["candidate_offset"] = self._candidate_buffer.append_durable(
+                        message.execution_id,
+                        message.articles,
+                        state["candidate_offset"],
                     )
                 elif state["average_word_count"] is not None:
                     outputs.extend(
@@ -132,11 +135,15 @@ class Q5ComparatorController:
                     outputs.extend(
                         self._matching_results(
                             message.execution_id,
-                            self._candidate_buffer.iterate(message.execution_id),
+                            self._candidate_buffer.iterate(
+                                message.execution_id,
+                                committed_offset=state["candidate_offset"],
+                            ),
                             message.average_word_count,
                         )
                     )
                 clear_buffer = True
+                state["candidate_offset"] = 0
             else:
                 state["ended_partitions"] = sorted(
                     {*state["ended_partitions"], message.partition_id}
@@ -173,6 +180,8 @@ class Q5ComparatorController:
                 self._candidate_buffer.clear(message.execution_id)
             self._publish_pending(store)
         except Exception:
+            # The state file may have been replaced before a failed commit returned.
+            self._stores.pop(message.execution_id, None)
             nack()
             raise
         ack()
@@ -207,12 +216,14 @@ class Q5ComparatorController:
                 "average_word_count": None,
                 "ended_partitions": [],
                 "completed": False,
+                "candidate_offset": 0,
             }
         if set(state) != {
             "average_received",
             "average_word_count",
             "ended_partitions",
             "completed",
+            "candidate_offset",
         }:
             raise PersistenceCorruptionError("invalid Q5Comparator state")
         received, average, ended, completed = (
@@ -225,6 +236,9 @@ class Q5ComparatorController:
             type(received) is not bool
             or (average is not None and not isinstance(average, (int, float)))
             or (not received and average is not None)
+            or type(state["candidate_offset"]) is not int
+            or state["candidate_offset"] < 0
+            or (received and state["candidate_offset"] != 0)
             or not isinstance(ended, list)
             or ended != sorted(set(ended))
             or any(
@@ -241,9 +255,16 @@ class Q5ComparatorController:
 
     def _store_for(self, execution_id):
         if execution_id not in self._stores:
-            self._stores[execution_id] = DurableExecutionStore(
-                AtomicJsonStore(self._persistence_layout.state_path(execution_id))
-            )
+            path = self._persistence_layout.state_path(execution_id)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            store = DurableExecutionStore(AtomicJsonStore(path))
+            # Persist execution directory entries before acknowledging a commit.
+            # Sync the state directory too if reopening after a failed replace sync.
+            for directory in path.parents:
+                fsync_directory(directory)
+                if directory == self._persistence_layout.root:
+                    break
+            self._stores[execution_id] = store
         return self._stores[execution_id]
 
     def _publish_pending(self, store):
@@ -271,6 +292,8 @@ class Q5ComparatorController:
             state = self._decode_state(store.state)
             if state["average_received"]:
                 self._candidate_buffer.clear(execution_id)
+            else:
+                self._candidate_buffer.recover(execution_id, state["candidate_offset"])
             self._publish_pending(store)
 
     def _handle_message(self, message: Message) -> None:
