@@ -1032,19 +1032,39 @@ particiones.
 
 Cuando una transición genera muchas salidas —Q3WordAggregator y Q5Comparator son
 los casos relevantes— se publican todas las entradas pendientes y se retiran del
-outbox con un único reemplazo atómico. Una caída a mitad de ese drenaje conserva el
-lote completo y puede repetir las publicaciones ya confirmadas, pero sus IDs son
-deterministas y el siguiente consumidor descarta el efecto duplicado. Esta decisión
-evita una reescritura y dos `fsync` por salida sin debilitar la garantía observable.
+outbox con un único registro WAL de confirmación. Una caída a mitad de ese drenaje
+conserva las salidas todavía no confirmadas y puede repetir las publicaciones cuyo
+confirm se perdió, pero sus IDs son deterministas y el siguiente consumidor
+descarta el efecto duplicado. La confirmación del lote evita un registro y un
+`fsync` por salida sin debilitar la garantía observable.
 
-InputBatcher combina la capa de snapshots con un journal incremental por ejecución.
-Los artículos que todavía pertenecen al batch abierto se agregan como registros
-JSONL completos a `pending-<generation>.jsonl`; cada append se sincroniza antes del
-ACK y su `message_id` se mantiene en memoria para descartar una redelivery. Cuando
-una entrada completa el batch, un único reemplazo atómico guarda su identidad, el
+`DurableExecutionStore` registra en `state.wal` cada aplicación de entrada como
+una transacción secuenciada: IDs de inbox, delta recursivo del estado y nuevas
+salidas de outbox. Las confirmaciones de publicación y las compactaciones de inbox
+también son registros incrementales. Cada registro completo termina en salto de
+línea y se sincroniza con `fsync` antes de modificar el estado en memoria, publicar
+o permitir el ACK; al crear el WAL se sincroniza además su directorio. La
+recuperación reproduce las secuencias posteriores al último snapshot. Un tail sin
+salto de línea se trunca desde el comienzo y se sincroniza; un registro completo
+inválido o una discontinuidad de secuencia se reporta como corrupción.
+
+Cada 256 transiciones se escribe un snapshot del estado compuesto mediante
+temporal, `flush`, `fsync`, reemplazo atómico y `fsync` del directorio. El snapshot
+guarda la última secuencia que cubre. El WAL se elimina y su directorio se
+sincroniza únicamente después de que ese snapshot quedó durable. Si hay una caída
+antes de borrar, el replay descarta los registros con secuencia ya cubierta; una
+caída posterior al borrado es segura porque el snapshot durable contiene sus
+cambios. Los snapshots previos a esta versión, sin número de secuencia, se toman
+como base cero.
+
+InputBatcher mantiene además un journal incremental por ejecución para los
+artículos que todavía pertenecen al batch abierto. Se agregan como registros JSONL
+completos a `pending-<generation>.jsonl`; cada append se sincroniza antes del ACK
+y su `message_id` se mantiene en memoria para descartar una redelivery. Cuando una
+entrada completa el batch, el WAL común confirma conjuntamente su identidad, el
 nuevo batch parcial, el número de generación y las salidas
-`ArticleBatchMessage` o `RoutedInputEndMessage` en la outbox. El checkpoint queda
-confirmado antes de retirar el journal de la generación anterior.
+`ArticleBatchMessage` o `RoutedInputEndMessage` en la outbox. El nuevo checkpoint
+queda confirmado antes de retirar el journal de la generación anterior.
 
 La generación hace segura esa rotación frente a caídas. Si queda un journal viejo
 después del checkpoint, la recuperación lo ignora y elimina; si el checkpoint no
@@ -1097,15 +1117,15 @@ guarda por palabra las presencias inglesa y francesa y si el resultado ya fue
 emitido. Q4WordCounter conserva conteos y finales; Q4Top20Reducer conserva
 candidatos, finales y resultados ordenados pendientes. Q5StatsWorker guarda suma y
 cantidad; Q5AverageReducer guarda los parciales y una copia del promedio por cola
-de Comparator; Q5Comparator combina su buffer JSONL de candidatos con un snapshot
-que contiene promedio, finales, completitud e inbox/outbox.
+de Comparator; Q5Comparator combina su buffer JSONL de candidatos con el snapshot
+y WAL que contienen promedio, finales, completitud e inbox/outbox.
 
 En Q5Comparator, `candidate_offset` indica cuántos bytes del JSONL están
 confirmados. Antes de registrar un lote en el inbox, el comparator agrega sus
 líneas al archivo y ejecuta `fsync`. Si es la primera escritura, también
-sincroniza el directorio. El reemplazo atómico del snapshot confirma la nueva
-posición junto con el inbox, el estado y el outbox. Agregar un lote requiere
-escribir solo sus líneas, sin recorrer el archivo completo.
+sincroniza el directorio. El WAL confirma la nueva posición junto con el inbox, el
+estado y el outbox. Agregar un lote requiere escribir solo sus líneas y el delta
+asociado, sin recorrer el archivo completo.
 
 Al reiniciar o reintentar una escritura, el comparator trunca cualquier dato
 posterior a la posición confirmada, incluidas líneas parciales. El inbox
