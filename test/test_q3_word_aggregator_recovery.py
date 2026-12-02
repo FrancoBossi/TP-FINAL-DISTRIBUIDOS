@@ -5,7 +5,11 @@ from unittest.mock import Mock
 
 from common.message_identity import build_sequenced_message_id
 from common.message_protocol.message import Q3WordPresenceBatchMessage, ResultMessage
-from common.persistence import AtomicJsonStore, PersistenceLayout
+from common.persistence import (
+    AtomicJsonStore,
+    DurableExecutionStore,
+    PersistenceLayout,
+)
 from q3.word_aggregator.controller import Q3WordAggregatorController
 
 
@@ -76,7 +80,9 @@ class TestQ3WordAggregatorRecovery(unittest.TestCase):
                 Mock(),
             )
 
-        document = AtomicJsonStore(self.layout.state_path("execution-1")).load()
+        document = DurableExecutionStore(
+            AtomicJsonStore(self.layout.state_path("execution-1"))
+        )._document
         self.assertEqual([], document["inbox"]["ids"])
         stream = next(iter(document["inbox"]["streams"].values()))
         self.assertEqual({"through": 199, "pending": []}, stream)

@@ -119,7 +119,8 @@ class TestResultSinkRecovery(unittest.TestCase):
         controller = self._controller(Mock())
         controller.process_message(self._end(0, "partition-0-end"), Mock(), Mock())
         path = self.layout.state_path("execution-1")
-        self.assertTrue(path.exists())
+        wal_path = path.with_suffix(".wal")
+        self.assertTrue(wal_path.exists())
 
         ack, nack = Mock(), Mock()
         terminal = ExecutionFailedMessage(
@@ -128,6 +129,7 @@ class TestResultSinkRecovery(unittest.TestCase):
         controller.process_message(terminal, ack, nack)
         ack.assert_called_once()
         self.assertFalse(path.exists())
+        self.assertFalse(wal_path.exists())
 
         messaging = Mock()
         restarted = self._controller(messaging)
