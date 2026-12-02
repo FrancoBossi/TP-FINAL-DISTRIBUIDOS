@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from common.message_identity import MessageSequence, parse_message_sequence
 from common.message_protocol.message import Message
 
 _SAFE_PATH_PART = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -14,6 +15,10 @@ _SAFE_PATH_PART = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 class PersistenceCorruptionError(RuntimeError):
     """The durable state exists but is not a valid state object."""
+
+
+class InboxCapacityError(RuntimeError):
+    """The fixed receive window cannot accept more out-of-order work."""
 
 
 @dataclass(frozen=True)
@@ -207,26 +212,35 @@ class AtomicJsonStore:
 class DurableExecutionStore:
     """Atomically persist inbox, component state and pending outputs."""
 
-    VERSION = 1
+    VERSION = 2
+    MAX_LEGACY_IDS = 64
+    MAX_STREAMS = 16
+    MAX_PENDING_RANGES = 64
 
     def __init__(self, store: AtomicJsonStore) -> None:
         self._store = store
         loaded = store.load()
-        self._document = self._empty_document() if loaded is None else loaded
+        self._document = (
+            self._empty_document() if loaded is None else self._migrate_document(loaded)
+        )
         self._validate_document(self._document)
 
     @classmethod
     def _empty_document(cls) -> dict[str, Any]:
         return {
             "version": cls.VERSION,
-            "inbox": [],
+            "inbox": {"ids": [], "streams": {}},
             "state": {},
             "outbox": [],
         }
 
     def has_applied(self, message_id: str) -> bool:
         self._validate_message_id(message_id)
-        return message_id in self._document["inbox"]
+        sequence = parse_message_sequence(message_id)
+        if sequence is None:
+            return message_id in self._document["inbox"]["ids"]
+        stream = self._document["inbox"]["streams"].get(sequence.stream)
+        return False if stream is None else self._sequence_was_applied(stream, sequence)
 
     @property
     def state(self) -> dict[str, Any]:
@@ -245,16 +259,35 @@ class DurableExecutionStore:
         outputs: Iterable[PendingOutput],
     ) -> bool:
         """Commit one input once; return False when it is already in the inbox."""
-        self._validate_message_id(message_id)
-        if self.has_applied(message_id):
+        return self.apply_many((message_id,), state, outputs)
+
+    def apply_many(
+        self,
+        message_ids: Iterable[str],
+        state: Mapping[str, Any],
+        outputs: Iterable[PendingOutput],
+    ) -> bool:
+        """Atomically apply several input identities with one state transition."""
+        message_ids = tuple(dict.fromkeys(message_ids))
+        if not message_ids:
+            raise ValueError("at least one message_id is required")
+        for message_id in message_ids:
+            self._validate_message_id(message_id)
+        applied = [self.has_applied(message_id) for message_id in message_ids]
+        if all(applied):
             return False
+        if any(applied):
+            raise PersistenceCorruptionError(
+                "atomic input group is only partially present in the inbox"
+            )
         if not isinstance(state, Mapping):
             raise ValueError("component state must be a mapping")
 
         new_outputs = tuple(outputs)
         self._validate_new_outputs(new_outputs)
         next_document = deepcopy(self._document)
-        next_document["inbox"].append(message_id)
+        for message_id in message_ids:
+            self._record_inbox(next_document["inbox"], message_id)
         next_document["state"] = deepcopy(dict(state))
         existing_outputs = {
             PendingOutput.from_record(record).key: record
@@ -299,21 +332,97 @@ class DurableExecutionStore:
         return True
 
     def compact_inbox(self, retained_message_ids: Iterable[str]) -> bool:
-        """Keep only IDs still needed after the broker accepted their ACKs."""
+        """Compact legacy identities; sequenced streams compact cumulatively."""
         retained = tuple(dict.fromkeys(retained_message_ids))
         for message_id in retained:
             self._validate_message_id(message_id)
-        current = self._document["inbox"]
+            if parse_message_sequence(message_id) is not None:
+                raise ValueError("sequenced IDs are compacted by their frontier")
+        current = self._document["inbox"]["ids"]
         if any(message_id not in current for message_id in retained):
             raise ValueError("cannot retain a message absent from the durable inbox")
         if current == list(retained):
             return False
 
         next_document = deepcopy(self._document)
-        next_document["inbox"] = list(retained)
+        next_document["inbox"]["ids"] = list(retained)
         self._store.save(next_document)
         self._document = next_document
         return True
+
+    @classmethod
+    def _record_inbox(cls, inbox: dict[str, Any], message_id: str) -> None:
+        sequence = parse_message_sequence(message_id)
+        if sequence is None:
+            ids = inbox["ids"]
+            if message_id in ids:
+                return
+            if len(ids) >= cls.MAX_LEGACY_IDS:
+                raise InboxCapacityError("legacy inbox capacity was exhausted")
+            ids.append(message_id)
+            return
+
+        streams = inbox["streams"]
+        stream = streams.get(sequence.stream)
+        if stream is None:
+            if len(streams) >= cls.MAX_STREAMS:
+                raise InboxCapacityError(
+                    "sequenced inbox stream capacity was exhausted"
+                )
+            stream = {"through": -1, "pending": []}
+            streams[sequence.stream] = stream
+        if cls._sequence_was_applied(stream, sequence):
+            return
+        cls._validate_non_overlapping(stream, sequence)
+        if sequence.first == stream["through"] + 1:
+            stream["through"] = sequence.last
+            cls._merge_pending(stream)
+            return
+        if len(stream["pending"]) >= cls.MAX_PENDING_RANGES:
+            raise InboxCapacityError("sequenced inbox receive window is full")
+        stream["pending"].append([sequence.first, sequence.last])
+        stream["pending"].sort(key=lambda item: item[0])
+
+    @staticmethod
+    def _sequence_was_applied(
+        stream: Mapping[str, Any], sequence: MessageSequence
+    ) -> bool:
+        if sequence.last <= stream["through"]:
+            return True
+        return [sequence.first, sequence.last] in stream["pending"]
+
+    @staticmethod
+    def _validate_non_overlapping(
+        stream: Mapping[str, Any], sequence: MessageSequence
+    ) -> None:
+        if sequence.first <= stream["through"] < sequence.last:
+            raise PersistenceCorruptionError(
+                "message range overlaps the inbox frontier"
+            )
+        for first, last in stream["pending"]:
+            if not (sequence.last < first or sequence.first > last):
+                raise PersistenceCorruptionError("message ranges overlap in the inbox")
+
+    @staticmethod
+    def _merge_pending(stream: dict[str, Any]) -> None:
+        pending = stream["pending"]
+        while pending and pending[0][0] == stream["through"] + 1:
+            _, last = pending.pop(0)
+            stream["through"] = last
+
+    @classmethod
+    def _migrate_document(cls, document: Any) -> Any:
+        if not isinstance(document, dict) or document.get("version") != 1:
+            return document
+        legacy_ids = document.get("inbox")
+        if not isinstance(legacy_ids, list) or len(legacy_ids) > cls.MAX_LEGACY_IDS:
+            raise PersistenceCorruptionError(
+                "legacy inbox cannot be migrated into the bounded representation"
+            )
+        migrated = deepcopy(document)
+        migrated["version"] = cls.VERSION
+        migrated["inbox"] = {"ids": legacy_ids, "streams": {}}
+        return migrated
 
     @staticmethod
     def _validate_message_id(message_id: str) -> None:
@@ -343,13 +452,21 @@ class DurableExecutionStore:
             raise PersistenceCorruptionError("invalid durable execution state")
         if document["version"] != cls.VERSION:
             raise PersistenceCorruptionError("unsupported durable state version")
-        if not isinstance(document["inbox"], list) or any(
-            not isinstance(message_id, str) or not message_id
-            for message_id in document["inbox"]
+        inbox = document["inbox"]
+        if not isinstance(inbox, dict) or set(inbox) != {"ids", "streams"}:
+            raise PersistenceCorruptionError("invalid durable inbox")
+        ids = inbox["ids"]
+        if not isinstance(ids, list) or any(
+            not isinstance(message_id, str) or not message_id for message_id in ids
         ):
             raise PersistenceCorruptionError("invalid durable inbox")
-        if len(set(document["inbox"])) != len(document["inbox"]):
+        if len(ids) > cls.MAX_LEGACY_IDS or len(set(ids)) != len(ids):
             raise PersistenceCorruptionError("durable inbox contains duplicates")
+        streams = inbox["streams"]
+        if not isinstance(streams, dict) or len(streams) > cls.MAX_STREAMS:
+            raise PersistenceCorruptionError("invalid durable inbox streams")
+        for stream_id, stream in streams.items():
+            cls._validate_stream(stream_id, stream)
         if not isinstance(document["state"], dict):
             raise PersistenceCorruptionError("invalid durable component state")
         if not isinstance(document["outbox"], list):
@@ -359,3 +476,28 @@ class DurableExecutionStore:
         keys = [output.key for output in outputs]
         if len(set(keys)) != len(keys):
             raise PersistenceCorruptionError("durable outbox contains duplicates")
+
+    @classmethod
+    def _validate_stream(cls, stream_id: Any, stream: Any) -> None:
+        if not isinstance(stream_id, str) or not re.fullmatch(
+            r"[0-9a-f]{64}", stream_id
+        ):
+            raise PersistenceCorruptionError("invalid sequenced inbox stream ID")
+        if not isinstance(stream, dict) or set(stream) != {"through", "pending"}:
+            raise PersistenceCorruptionError("invalid sequenced inbox stream")
+        through, pending = stream["through"], stream["pending"]
+        if type(through) is not int or through < -1:
+            raise PersistenceCorruptionError("invalid sequenced inbox frontier")
+        if not isinstance(pending, list) or len(pending) > cls.MAX_PENDING_RANGES:
+            raise PersistenceCorruptionError("invalid sequenced inbox window")
+        previous = through
+        for item in pending:
+            if (
+                not isinstance(item, list)
+                or len(item) != 2
+                or any(type(value) is not int for value in item)
+                or item[0] <= previous + 1
+                or item[1] < item[0]
+            ):
+                raise PersistenceCorruptionError("invalid sequenced inbox range")
+            previous = item[1]

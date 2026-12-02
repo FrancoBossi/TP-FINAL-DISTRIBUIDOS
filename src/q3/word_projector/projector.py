@@ -13,7 +13,27 @@ def project_batch(
     message: TokenizedArticleBatchMessage,
     router: PartitionRouter,
 ) -> dict[str, Q3WordPresenceBatchMessage]:
-    batches: dict[str, Q3WordPresenceBatchMessage] = {}
+    # Emit one range for every destination, including empty batches. This keeps
+    # each partition's sequence space contiguous so its inbox can advance a
+    # cumulative frontier instead of retaining every message ID.
+    batches = {
+        queue: Q3WordPresenceBatchMessage(
+            presences=[],
+            execution_id=message.execution_id,
+            reply_queue=message.reply_queue,
+            message_id=derive_message_id(
+                execution_id=message.execution_id,
+                input_message_id=message.message_id,
+                producer_id="q3_word_projector",
+                operation="word_presence_batch",
+                identity={"destination": queue},
+            ),
+        )
+        for queue in (
+            f"{router.queue_prefix}.{partition}"
+            for partition in range(router.partition_count)
+        )
+    }
     for presence in _iter_presences(message):
         queue = _queue_for_word(router, message.execution_id, presence["word"])
         _append_presence(batches, queue, presence, message)
@@ -40,17 +60,4 @@ def _append_presence(
     presence: dict[str, str],
     message: TokenizedArticleBatchMessage,
 ) -> None:
-    if queue not in batches:
-        batches[queue] = Q3WordPresenceBatchMessage(
-            presences=[],
-            execution_id=message.execution_id,
-            reply_queue=message.reply_queue,
-            message_id=derive_message_id(
-                execution_id=message.execution_id,
-                input_message_id=message.message_id,
-                producer_id="q3_word_projector",
-                operation="word_presence_batch",
-                identity={"destination": queue},
-            ),
-        )
     batches[queue].presences.append(presence)

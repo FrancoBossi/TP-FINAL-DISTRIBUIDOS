@@ -208,19 +208,30 @@ class TestQ5DateRouter(unittest.TestCase):
             ["execution-123", "article-2021"],
             ensure_ascii=False,
         )
-        messaging.publish_candidates_to.assert_called_once_with(
-            candidate_router.queue_for(key),
-            Q5CandidateBatchMessage(
-                [
-                    {
-                        "article_id": "article-2021",
-                        "url": "https://example.com/2021",
-                        "word_count": 3,
-                    }
-                ],
-                "execution-123",
-                "results.execution-123",
-            ),
+        destination = candidate_router.queue_for(key)
+        self.assertEqual(3, messaging.publish_candidates_to.call_count)
+        by_destination = {
+            queue: batch
+            for queue, batch in (
+                call.args for call in messaging.publish_candidates_to.call_args_list
+            )
+        }
+        self.assertEqual(
+            [
+                {
+                    "article_id": "article-2021",
+                    "url": "https://example.com/2021",
+                    "word_count": 3,
+                }
+            ],
+            by_destination[destination].articles,
+        )
+        self.assertTrue(
+            all(
+                not batch.articles
+                for queue, batch in by_destination.items()
+                if queue != destination
+            )
         )
         messaging.publish_candidates.assert_not_called()
 

@@ -380,14 +380,11 @@ Para cada artículo:
 
 El InputBatcher mantiene estado por ejecución. Por eso todos los artículos y el final de una ejecución deben llegar a la misma partición. Distintas ejecuciones sí pueden asignarse a distintas particiones. Compose despliega tres colas e instancias con identificadores `0`, `1` y `2`; Gateway calcula la partición mediante SHA-256 sobre `execution_id`. Cada cola tiene un solo consumidor, mientras las tres instancias comparten `preprocessor.input` como salida.
 
-Cada `ArticleBatchMessage` recibe una identidad determinista calculada a partir de
-la partición de InputBatcher y de la lista ordenada de los `message_id` de sus
-artículos. Se eligió esta clave en lugar de un contador durable porque expresa el
-contenido lógico exacto del batch y no introduce otro estado secuencial. La lista
-se conserva localmente mientras se arma el batch y solo el hash resultante viaja
-por RabbitMQ. La implementación durable guarda conjuntamente los artículos, esos
-IDs y los tamaños calculados, por lo que una partición reiniciada reconstruye el
-mismo batch y conserva exactamente su límite por bytes.
+Cada `ArticleBatchMessage` recibe una identidad `m2` determinista calculada a partir
+de la partición de InputBatcher y del rango contiguo cubierto por los artículos del
+batch. La implementación durable guarda conjuntamente los artículos, sus IDs y los
+tamaños calculados, por lo que una partición reiniciada reconstruye el mismo rango
+y conserva exactamente su límite por bytes.
 
 Antes de confirmar un artículo que no completa un batch, InputBatcher agrega el
 mensaje completo a un journal incremental `pending-<generation>.jsonl` y ejecuta
@@ -951,25 +948,21 @@ Los resultados y finales que cruzan la frontera hacia el cliente agregan
 `result_id`. Este identificador permite que el cliente reconozca un resultado ya
 escrito cuando se perdió su ACK y vuelva a confirmarlo sin duplicar una línea.
 
-Se evaluó transportar también `producer_id`, `sequence` y `causation_id` en todos
-los mensajes. Se descartó porque downstream no necesita esos datos para decidir si
-una entrada ya fue aplicada. El productor utiliza localmente su identidad estable,
-una secuencia persistida o el ID de la entrada para calcular `message_id`; la
-relación causal queda disponible en sus logs y journal. Así se mantiene pequeño el
-contrato compartido y se evita acoplar cada consumidor a detalles internos de la
-etapa anterior.
-
-Los IDs se calculan con SHA-256 sobre una representación JSON canónica, con versión
-y dominio explícitos. El prefijo `m1` corresponde a mensajes y `r1` a resultados.
-No se hashea el mensaje serializado completo.
+Los DATA que pertenecen al flujo de artículos utilizan IDs `m2`. El identificador
+contiene el hash SHA-256 del stream lógico y los extremos de 64 bits del rango de
+entrada cubierto. La secuencia no se agrega como otro campo del DTO: queda dentro
+de `message_id`. Una transformación deriva un nuevo stream, pero conserva el rango
+de la entrada. Los controles y agregados cuya cardinalidad está limitada por la
+topología mantienen IDs deterministas `m1`; los resultados externos conservan
+`r1`. No se hashea el mensaje serializado completo.
 
 La fuente concreta depende de la operación:
 
 | Operación | Material estable utilizado para el ID |
 |---|---|
 | Artículo de ingreso | `execution_id` y secuencia asignada por Gateway durante la conexión |
-| Batch de InputBatcher | `execution_id`, partición y lista ordenada de IDs de entrada |
-| Transformación o fan-out | `message_id` de entrada, etapa, destino e índice determinista de salida |
+| Batch de InputBatcher | `execution_id`, partición y rango contiguo desde el primer hasta el último artículo |
+| Transformación o fan-out | rango de entrada, etapa, operación y destino determinista |
 | Final de partición | ejecución, etapa o query, partición y literal `end` |
 | Parcial o agregado | ejecución, productor lógico, partición y clase de agregado |
 | Resultado Q1/Q2/Q5 | ejecución, query y URL del artículo |
@@ -1020,6 +1013,22 @@ pendiente conserva destino, cuerpo serializado e identidad, y su clave durable e
 particiones. Un publisher confirm permite retirar solamente esa salida. Si el
 proceso reinicia antes, la salida se recupera y se publica nuevamente con la misma
 identidad.
+
+La inbox no conserva el historial completo de DATA. Siguiendo el ACK acumulativo y
+la ventana de recepción de TCP, por cada stream `m2` persiste `through`, el extremo
+del prefijo contiguo aplicado, y una ventana fija de hasta 64 rangos adelantados.
+Al completar un hueco, el frente absorbe los rangos contiguos y elimina sus
+entradas. La representación limita además cada ejecución a 16 streams y a 64 IDs
+`m1` para controles de cardinalidad acotada. Alcanzar cualquiera de esos límites
+rechaza la transición antes de modificar estado o enviar ACK. Por lo tanto, la
+metadata de deduplicación ocupa espacio constante respecto de la cantidad total de
+mensajes recibidos.
+
+Los splits particionados de Q3, Q4 y Q5 envían un batch vacío cuando un rango no
+contiene datos para un destino. El batch vacío no altera el acumulador, pero evita
+confundir un filtro legítimo con un rango perdido y permite avanzar el frente. El
+costo aceptado es tráfico adicional pequeño y acotado por la cantidad fija de
+particiones.
 
 Cuando una transición genera muchas salidas —Q3WordAggregator y Q5Comparator son
 los casos relevantes— se publican todas las entradas pendientes y se retiran del
@@ -1179,7 +1188,7 @@ tal como se acordó para el hito.
 ### 18.5 Estado de implementación y validación
 
 Al cierre del baseline, `execution_id` y `article_id` ya existían. El helper común
-que genera y deriva IDs canónicos `m1` y `r1` está implementado y probado. Gateway
+que genera y deriva IDs canónicos `m1`, `m2` y `r1` está implementado y probado. Gateway
 asigna `message_id` al ingreso; InputBatcher deriva el batch de los IDs ordenados de
 entrada; y las transformaciones, fan-outs, splits particionados, agregados y
 barreras posteriores generan identidades deterministas según las reglas de esta
@@ -1193,7 +1202,7 @@ salida comprometida antes de publicarse y un fan-out de Q5 confirmado solamente 
 uno de sus destinos. En todos los casos el reinicio drena la outbox sin volver a
 aplicar la entrada. El cliente prueba también la deduplicación por `result_id`.
 
-La suite completa contiene 467 tests, y la configuración de Compose, lint, formato
+La suite completa contiene 472 tests, y la configuración de Compose, lint, formato
 y `git diff --check` son válidos. Se validó la recuperación de datos punta a punta:
 durante una ejecución de 300 artículos se enviaron `SIGKILL` simultáneos a todas las
 réplicas del pipeline y a ResultSink, dejando Gateway y RabbitMQ activos. Después
@@ -1403,7 +1412,7 @@ Se descartó mantener JSON en ambos tramos porque eso obligaba al cliente a cons
 
 ### 22.2 Evidencia disponible al corte
 
-- La suite local completa contiene 467 tests.
+- La suite local completa contiene 472 tests.
 - Las pruebas de tolerancia reconstruyen estado durable de InputBatcher, QueryRouter,
   Q3WordAggregator, Q5AverageReducer y ResultSink; incluyen caída antes de publicar,
   barrera incompleta, fan-out parcialmente confirmado y redelivery al cliente.

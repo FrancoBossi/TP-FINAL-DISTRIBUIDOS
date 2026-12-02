@@ -56,6 +56,35 @@ El sistema debe resolver las siguientes consultas:
 | Limpieza de recursos de ejecuciones resueltas o fallidas | Implementada y auditada en desconexión de cliente y en las 60 corridas de la matriz exhaustiva |
 | Gateway dentro del modelo de fallos | Excluido por indicación de la cátedra; se asume disponible y debe mantenerse mínimo |
 
+### Corrección del 2/12/2026: inbox acotada
+
+La inbox dejó de conservar un `message_id` por cada DATA recibido. Los artículos
+ingresan con IDs `m2` que codifican un stream lógico y un rango secuencial de 64
+bits. InputBatcher agrupa rangos contiguos y las transformaciones preservan el
+rango al derivar la identidad de sus salidas. Cada consumidor durable guarda por
+stream solamente:
+
+- `through`: el extremo del mayor prefijo contiguo ya aplicado;
+- hasta 64 rangos adelantados, equivalentes a una ventana de recepción;
+- hasta 16 streams y 64 IDs `m1` para controles de cardinalidad acotada.
+
+Una redelivery cuyo rango termina antes de `through` se descarta sin guardar su ID.
+Cuando llega el rango que completa un hueco, el frente avanza y elimina de la
+ventana todos los rangos contiguos. Si la ventana está llena, la entrada no se
+aplica ni recibe ACK. Por lo tanto, el tamaño de la metadata de deduplicación tiene
+un límite fijo y no depende de la cantidad total de artículos o batches.
+
+Para que un hueco represente realmente un mensaje demorado, Q3WordProjector,
+Q4Q5WordProjector y Q5DateRouter publican también batches vacíos hacia cada
+partición. Esos mensajes no cambian el estado funcional, pero permiten avanzar el
+frente acumulativo. El esquema sigue la idea de TCP: numeración, ACK acumulativo y
+ventana de recepción; RabbitMQ continúa proporcionando la retransmisión física.
+
+La prueba de la capa común aplica 1.000 mensajes contiguos y verifica que el
+snapshot conserve un único frente y cero IDs individuales. También cubre rangos
+fuera de orden, redelivery, límite de ventana, reinicio y migración del snapshot
+anterior. La suite completa queda en 472 tests.
+
 ## Hito 3: tolerancia a fallos
 
 Esta sección es el tablero interno para el último hito. Distingue requisitos de
@@ -261,18 +290,19 @@ Esta decisión evita acoplar el protocolo a información de tracing que no parti
 de la corrección. Cuando haga falta diagnóstico, la relación causal se registra en
 logs y journals del productor.
 
-Los IDs usarán una versión explícita y SHA-256 sobre JSON canónico UTF-8, con
-claves ordenadas y separadores fijos. El prefijo distingue el dominio (`m1` para
-mensajes y `r1` para resultados). No se hashea
+Los IDs usan una versión explícita y SHA-256 sobre JSON canónico UTF-8, con
+claves ordenadas y separadores fijos. `m1` identifica controles y agregados
+acotados, `m2` identifica rangos secuenciales de DATA y `r1` identifica resultados. No se hashea
 el mensaje serializado completo porque agregar metadatos o cambiar el orden de
 campos no debe modificar su identidad.
 
-El helper común para generar y derivar `m1` y `r1` está implementado en
+El helper común para generar y derivar `m1`, `m2` y `r1` está implementado en
 `src/common/message_identity.py`. Gateway identifica el ingreso, InputBatcher deriva
 la identidad de cada batch y el resto del DAG propaga IDs deterministas por
 transformaciones, fan-outs, splits, agregaciones y barreras. `ResultMessage` y
 `QueryEndMessage` llevan además `result_id`, que ya cruza el protocolo binario hasta
-el cliente. Todavía no existen inbox/outbox ni deduplicación durable.
+el cliente. La inbox/outbox durable utiliza los rangos `m2` para deduplicar con
+espacio acotado.
 
 Reglas de derivación:
 
@@ -282,14 +312,11 @@ Reglas de derivación:
    `(execution_id, "gateway", "input_end", total_articles)`. Esto distingue dos
    ocurrencias aunque tengan el mismo payload y no agrega estado durable al Gateway.
 2. InputBatcher deriva cada `ArticleBatchMessage` de la partición que lo produce y
-   de la lista ordenada de `message_id` de los artículos que contiene. La lista es
-   estado local: solo el hash resultante viaja en el DTO. Cuando se implemente la
-   recuperación, el batch parcial deberá persistir sus artículos y esa lista para
-   reconstruir exactamente el mismo ID después de reiniciar.
-3. Una transformación uno-a-uno deriva la salida de
-   `(input_message_id, producer_id, output_kind, destination, output_index)`. Para un
-   fan-out o split, destinos e índices se asignan de manera determinista; una
-   reejecución genera los mismos IDs aunque publique nuevamente.
+   del rango contiguo cubierto por sus artículos. El batch parcial conserva sus
+   artículos e IDs para reconstruir exactamente el mismo rango después de reiniciar.
+3. Una transformación uno-a-uno o un split deriva el stream de salida de la etapa,
+   operación y destino, y conserva los extremos del rango de entrada. Una
+   reejecución genera el mismo ID aunque publique nuevamente.
 4. Los controles de fin se identifican por su significado, por ejemplo
    `(execution_id, stage, partition_id, "end")`; no dependen del último mensaje
    que casualmente completó la barrera.
@@ -306,9 +333,9 @@ Aplicación por familia actual:
 | Familia | Tipos actuales | Fuente de identidad |
 |---|---|---|
 | Ingreso | `RoutedArticleMessage`, `RoutedInputEndMessage` | `input_sequence` asignada por Gateway |
-| Batching | `ArticleBatchMessage` | partición de InputBatcher + lista ordenada de IDs de entrada |
-| Transformación pura | `NormalizedArticleBatchMessage`, `Q1Q2ArticleBatchMessage`, `Q1CandidateBatchMessage`, `Q2CandidateBatchMessage`, `ImageCandidateBatchMessage`, `TextArticleBatchMessage`, `TokenizedArticleBatchMessage` | ID de entrada + tipo de salida + destino + índice |
-| Split particionado | `Q3WordPresenceBatchMessage`, `Q4WordBatchMessage`, `Q5ArticleWordCountBatchMessage`, `Q5HistoricalWordCountBatchMessage`, `Q5CandidateBatchMessage` | ID de entrada + partición destino + índice del sub-batch |
+| Batching | `ArticleBatchMessage` | partición de InputBatcher + rango contiguo de entrada |
+| Transformación pura | `NormalizedArticleBatchMessage`, `Q1Q2ArticleBatchMessage`, `Q1CandidateBatchMessage`, `Q2CandidateBatchMessage`, `ImageCandidateBatchMessage`, `TextArticleBatchMessage`, `TokenizedArticleBatchMessage` | rango de entrada + tipo de salida + destino |
+| Split particionado | `Q3WordPresenceBatchMessage`, `Q4WordBatchMessage`, `Q5ArticleWordCountBatchMessage`, `Q5HistoricalWordCountBatchMessage`, `Q5CandidateBatchMessage` | rango de entrada + partición destino; incluye batches vacíos |
 | Agregación | `Q4PartialTopBatchMessage`, `Q5PartialStatsMessage`, `Q5AverageMessage` | ejecución + productor/partición + operación lógica |
 | Barreras | `PartitionEndMessage`, `Q4PartitionEndMessage`, `Q5StatsPartitionEndMessage`, `QueryPartitionEndMessage` | ejecución + etapa/query + partición + `end` |
 | Frontera de salida | `ResultMessage`, `QueryEndMessage` | `result_id` lógico estable y `message_id` derivado de este |
