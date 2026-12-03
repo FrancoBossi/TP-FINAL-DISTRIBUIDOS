@@ -995,24 +995,35 @@ reemplazo atómico. Cada componente/partición tiene un volumen separado; no hay
 estado mutable compartido entre workers. RabbitMQ queda excluido de esta
 persistencia porque el broker no cae en el modelo evaluado.
 
-El sustrato implementado utiliza un único objeto JSON por ejecución en
-`<state_root>/<component>/partition-<id>/executions/<execution_id>/state.json`.
-Inbox, estado del componente y outbox comparten ese objeto para que una
-transición lógica tenga un único punto de commit. La escritura se realiza sobre
-`.state.json.tmp` en el mismo directorio, seguida por `flush`, `fsync` del archivo,
-`os.replace` y `fsync` del directorio. Un temporal encontrado al recuperar se
-interpreta como una transición que no alcanzó el reemplazo y se descarta; el último
-estado confirmado se conserva. En cambio, un `state.json` corrupto genera un error
-explícito para evitar continuar desde un estado parcial o inventado.
+El sustrato implementado mantiene por ejecución un snapshot en
+`<state_root>/<component>/partition-<id>/executions/<execution_id>/state.json` y
+un journal incremental `state.wal`. Inbox, estado del componente y outbox se
+confirman juntos en cada registro WAL, que constituye el punto de commit de la
+transición. `state.json` se genera periódicamente como checkpoint mediante un
+temporal en el mismo directorio, `flush`, `fsync`, `os.replace` y `fsync` del
+directorio. Un temporal huérfano se descarta y un snapshot confirmado corrupto
+genera un error explícito para evitar continuar desde estado parcial o inventado.
 
-La capa común incluye también la transición `inbox + state + outbox`. Una entrada
-nueva y todas sus salidas se confirman en el mismo reemplazo atómico; una entrada
-cuyo `message_id` ya figura en inbox no vuelve a mutar el estado. Cada salida
-pendiente conserva destino, cuerpo serializado e identidad, y su clave durable es
-`(destination, message_id)` para soportar el envío del mismo control a varias
-particiones. Un publisher confirm permite retirar solamente esa salida. Si el
-proceso reinicia antes, la salida se recupera y se publica nuevamente con la misma
-identidad.
+Una entrada nueva, su delta de estado y todas sus salidas se confirman en el mismo
+registro WAL; una entrada cuyo `message_id` ya figura en inbox no vuelve a mutar el
+estado. Cada salida pendiente conserva destino, cuerpo serializado e identidad, y
+su clave durable es `(destination, message_id)` para soportar el envío del mismo
+control a varias particiones. Un publisher confirm registra incrementalmente su
+retiro. Si el proceso reinicia antes, la salida se recupera y se publica nuevamente
+con la misma identidad.
+
+#### Correcciones posteriores a la devolución preliminar
+
+Las tres observaciones se resolvieron sobre el mismo protocolo durable:
+
+1. **Inbox acotada:** los DATA usan streams y rangos secuenciales `m2`; cada inbox
+   conserva un frente acumulativo y una ventana fija, no el historial completo.
+2. **Candidate buffer de Q5 atómico:** el JSONL se sincroniza antes del commit y su
+   offset confirmado forma parte de la misma transición que inbox, estado y outbox;
+   los reintentos deduplican y la recuperación trunca cualquier cola no confirmada.
+3. **Persistencia incremental:** las transiciones se agregan a `state.wal` con
+   `fsync` antes del ACK y `state.json` queda como checkpoint periódico que permite
+   borrar de forma segura el WAL ya cubierto.
 
 La inbox no conserva el historial completo de DATA. Siguiendo el ACK acumulativo y
 la ventana de recepción de TCP, por cada stream `m2` persiste `through`, el extremo
@@ -1032,19 +1043,42 @@ particiones.
 
 Cuando una transición genera muchas salidas —Q3WordAggregator y Q5Comparator son
 los casos relevantes— se publican todas las entradas pendientes y se retiran del
-outbox con un único reemplazo atómico. Una caída a mitad de ese drenaje conserva el
-lote completo y puede repetir las publicaciones ya confirmadas, pero sus IDs son
-deterministas y el siguiente consumidor descarta el efecto duplicado. Esta decisión
-evita una reescritura y dos `fsync` por salida sin debilitar la garantía observable.
+outbox con un único registro WAL de confirmación. Una caída a mitad de ese drenaje
+conserva las salidas todavía no confirmadas y puede repetir las publicaciones cuyo
+confirm se perdió, pero sus IDs son deterministas y el siguiente consumidor
+descarta el efecto duplicado. La confirmación del lote evita un registro y un
+`fsync` por salida sin debilitar la garantía observable.
 
-InputBatcher combina la capa de snapshots con un journal incremental por ejecución.
-Los artículos que todavía pertenecen al batch abierto se agregan como registros
-JSONL completos a `pending-<generation>.jsonl`; cada append se sincroniza antes del
-ACK y su `message_id` se mantiene en memoria para descartar una redelivery. Cuando
-una entrada completa el batch, un único reemplazo atómico guarda su identidad, el
+`DurableExecutionStore` registra en `state.wal` cada aplicación de entrada como
+una transacción secuenciada: IDs de inbox, delta recursivo del estado y nuevas
+salidas de outbox. Las confirmaciones de publicación y las compactaciones de inbox
+también son registros incrementales. Antes del append se valida recursivamente que
+las claves del estado sean strings, requisito de los objetos JSON; una transición
+no serializable se rechaza sin modificar inbox, estado, outbox ni WAL y, por lo
+tanto, nunca habilita un ACK. Cada registro completo termina en salto de línea y se
+sincroniza con `fsync` antes de modificar el estado en memoria, publicar o permitir
+el ACK; al crear el WAL se sincroniza además su directorio. La recuperación
+reproduce las secuencias posteriores al último snapshot. Un tail sin salto de línea
+se trunca desde el comienzo y se sincroniza; un registro completo inválido o una
+discontinuidad de secuencia se reporta como corrupción.
+
+Cada 256 transiciones se escribe un snapshot del estado compuesto mediante
+temporal, `flush`, `fsync`, reemplazo atómico y `fsync` del directorio. El snapshot
+guarda la última secuencia que cubre. El WAL se elimina y su directorio se
+sincroniza únicamente después de que ese snapshot quedó durable. Si hay una caída
+antes de borrar, el replay descarta los registros con secuencia ya cubierta; una
+caída posterior al borrado es segura porque el snapshot durable contiene sus
+cambios. Los snapshots previos a esta versión, sin número de secuencia, se toman
+como base cero.
+
+InputBatcher mantiene además un journal incremental por ejecución para los
+artículos que todavía pertenecen al batch abierto. Se agregan como registros JSONL
+completos a `pending-<generation>.jsonl`; cada append se sincroniza antes del ACK
+y su `message_id` se mantiene en memoria para descartar una redelivery. Cuando una
+entrada completa el batch, el WAL común confirma conjuntamente su identidad, el
 nuevo batch parcial, el número de generación y las salidas
-`ArticleBatchMessage` o `RoutedInputEndMessage` en la outbox. El checkpoint queda
-confirmado antes de retirar el journal de la generación anterior.
+`ArticleBatchMessage` o `RoutedInputEndMessage` en la outbox. El nuevo checkpoint
+queda confirmado antes de retirar el journal de la generación anterior.
 
 La generación hace segura esa rotación frente a caídas. Si queda un journal viejo
 después del checkpoint, la recuperación lo ignora y elimina; si el checkpoint no
@@ -1097,15 +1131,15 @@ guarda por palabra las presencias inglesa y francesa y si el resultado ya fue
 emitido. Q4WordCounter conserva conteos y finales; Q4Top20Reducer conserva
 candidatos, finales y resultados ordenados pendientes. Q5StatsWorker guarda suma y
 cantidad; Q5AverageReducer guarda los parciales y una copia del promedio por cola
-de Comparator; Q5Comparator combina su buffer JSONL de candidatos con un snapshot
-que contiene promedio, finales, completitud e inbox/outbox.
+de Comparator; Q5Comparator combina su buffer JSONL de candidatos con el snapshot
+y WAL que contienen promedio, finales, completitud e inbox/outbox.
 
 En Q5Comparator, `candidate_offset` indica cuántos bytes del JSONL están
 confirmados. Antes de registrar un lote en el inbox, el comparator agrega sus
 líneas al archivo y ejecuta `fsync`. Si es la primera escritura, también
-sincroniza el directorio. El reemplazo atómico del snapshot confirma la nueva
-posición junto con el inbox, el estado y el outbox. Agregar un lote requiere
-escribir solo sus líneas, sin recorrer el archivo completo.
+sincroniza el directorio. El WAL confirma la nueva posición junto con el inbox, el
+estado y el outbox. Agregar un lote requiere escribir solo sus líneas y el delta
+asociado, sin recorrer el archivo completo.
 
 Al reiniciar o reintentar una escritura, el comparator trunca cualquier dato
 posterior a la posición confirmada, incluidas líneas parciales. El inbox
@@ -1217,7 +1251,7 @@ salida comprometida antes de publicarse y un fan-out de Q5 confirmado solamente 
 uno de sus destinos. En todos los casos el reinicio drena la outbox sin volver a
 aplicar la entrada. El cliente prueba también la deduplicación por `result_id`.
 
-La suite completa contiene 472 tests, y la configuración de Compose, lint, formato
+La suite completa contiene 483 tests, y la configuración de Compose, lint, formato
 y `git diff --check` son válidos. Se validó la recuperación de datos punta a punta:
 durante una ejecución de 300 artículos se enviaron `SIGKILL` simultáneos a todas las
 réplicas del pipeline y a ResultSink, dejando Gateway y RabbitMQ activos. Después
@@ -1452,7 +1486,7 @@ Se descartó mantener JSON en ambos tramos porque eso obligaba al cliente a cons
 
 ### 22.2 Evidencia disponible al corte
 
-- La suite local completa contiene 472 tests.
+- La suite local completa contiene 483 tests.
 - Las pruebas de tolerancia reconstruyen estado durable de InputBatcher, QueryRouter,
   Q3WordAggregator, Q5AverageReducer y ResultSink; incluyen caída antes de publicar,
   barrera incompleta, fan-out parcialmente confirmado y redelivery al cliente.

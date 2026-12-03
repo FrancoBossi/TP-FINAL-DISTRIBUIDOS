@@ -133,7 +133,9 @@ class PersistenceLayout:
             return ()
         execution_ids = []
         for entry in self.executions_path.iterdir():
-            if not entry.is_dir() or not (entry / "state.json").is_file():
+            if not entry.is_dir() or not any(
+                (entry / filename).is_file() for filename in ("state.json", "state.wal")
+            ):
                 continue
             try:
                 execution_ids.append(_validate_path_part(entry.name, "execution_id"))
@@ -211,20 +213,30 @@ class AtomicJsonStore:
 
 
 class DurableExecutionStore:
-    """Atomically persist inbox, component state and pending outputs."""
+    """Persist inbox, component state and pending outputs through a WAL."""
 
     VERSION = 2
     MAX_LEGACY_IDS = 64
     MAX_STREAMS = 16
     MAX_PENDING_RANGES = 64
+    CHECKPOINT_INTERVAL = 256
 
     def __init__(self, store: AtomicJsonStore) -> None:
         self._store = store
         loaded = store.load()
+        snapshot_sequence = 0
+        if loaded is not None:
+            snapshot_sequence = loaded.pop("_wal_sequence", 0)
+            if type(snapshot_sequence) is not int or snapshot_sequence < 0:
+                raise PersistenceCorruptionError("invalid snapshot WAL sequence")
         self._document = (
             self._empty_document() if loaded is None else self._migrate_document(loaded)
         )
         self._validate_document(self._document)
+        self._wal_path = store.path.with_suffix(".wal")
+        self._sequence = snapshot_sequence
+        self._records_since_checkpoint = 0
+        self._recover_wal(snapshot_sequence)
 
     @classmethod
     def _empty_document(cls) -> dict[str, Any]:
@@ -283,6 +295,7 @@ class DurableExecutionStore:
             )
         if not isinstance(state, Mapping):
             raise ValueError("component state must be a mapping")
+        _validate_object_keys(state)
 
         new_outputs = tuple(outputs)
         self._validate_new_outputs(new_outputs)
@@ -294,6 +307,7 @@ class DurableExecutionStore:
             PendingOutput.from_record(record).key: record
             for record in next_document["outbox"]
         }
+        appended_outputs: list[dict[str, str]] = []
         for output in new_outputs:
             existing = existing_outputs.get(output.key)
             if existing is not None:
@@ -303,9 +317,22 @@ class DurableExecutionStore:
             record = output.to_record()
             next_document["outbox"].append(record)
             existing_outputs[output.key] = record
+            appended_outputs.append(record)
 
-        self._store.save(next_document)
+        state_set, state_delete = self._state_delta(
+            self._document["state"], next_document["state"]
+        )
+        self._append_event(
+            {
+                "operation": "apply",
+                "message_ids": list(message_ids),
+                "state_set": state_set,
+                "state_delete": state_delete,
+                "outputs": appended_outputs,
+            }
+        )
         self._document = next_document
+        self._checkpoint_if_needed()
         return True
 
     def confirm(self, output: PendingOutput) -> bool:
@@ -313,7 +340,7 @@ class DurableExecutionStore:
         return self.confirm_many((output,))
 
     def confirm_many(self, outputs: Iterable[PendingOutput]) -> bool:
-        """Durably remove broker-confirmed outputs with a single snapshot write."""
+        """Durably remove broker-confirmed outputs with one WAL record."""
         confirmed = {output.key for output in outputs}
         if not confirmed:
             return False
@@ -328,8 +355,14 @@ class DurableExecutionStore:
 
         next_document = deepcopy(self._document)
         next_document["outbox"] = remaining
-        self._store.save(next_document)
+        self._append_event(
+            {
+                "operation": "confirm",
+                "keys": [list(key) for key in sorted(confirmed)],
+            }
+        )
         self._document = next_document
+        self._checkpoint_if_needed()
         return True
 
     def compact_inbox(self, retained_message_ids: Iterable[str]) -> bool:
@@ -347,9 +380,235 @@ class DurableExecutionStore:
 
         next_document = deepcopy(self._document)
         next_document["inbox"]["ids"] = list(retained)
-        self._store.save(next_document)
+        self._append_event(
+            {"operation": "compact_inbox", "retained_ids": list(retained)}
+        )
         self._document = next_document
+        self._checkpoint_if_needed()
         return True
+
+    @classmethod
+    def _state_delta(
+        cls, current: Mapping[str, Any], updated: Mapping[str, Any]
+    ) -> tuple[list[dict[str, Any]], list[list[str]]]:
+        state_set: list[dict[str, Any]] = []
+        state_delete: list[list[str]] = []
+
+        def compare(
+            previous: Any, value: Any, path: list[str], previous_exists: bool
+        ) -> None:
+            if (
+                previous_exists
+                and isinstance(previous, Mapping)
+                and isinstance(value, Mapping)
+            ):
+                for key in previous.keys() - value.keys():
+                    state_delete.append([*path, key])
+                for key, item in value.items():
+                    compare(previous.get(key), item, [*path, key], key in previous)
+            elif not previous_exists or previous != value:
+                state_set.append({"path": path, "value": deepcopy(value)})
+
+        for key in current.keys() - updated.keys():
+            state_delete.append([key])
+        for key, value in updated.items():
+            compare(current.get(key), value, [key], key in current)
+        return state_set, state_delete
+
+    def _append_event(self, event: dict[str, Any]) -> None:
+        record = {"sequence": self._sequence + 1, **event}
+        try:
+            encoded = (
+                json.dumps(
+                    record,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                + b"\n"
+            )
+        except (TypeError, ValueError) as error:
+            raise ValueError("WAL record must contain valid JSON values") from error
+
+        self._wal_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._wal_path.open("a+b", buffering=0) as wal:
+            wal.seek(0, os.SEEK_END)
+            offset = wal.tell()
+            try:
+                if wal.write(encoded) != len(encoded):
+                    raise OSError("incomplete WAL write")
+                os.fsync(wal.fileno())
+                if offset == 0:
+                    fsync_directory(self._wal_path.parent)
+            except BaseException:
+                wal.truncate(offset)
+                os.fsync(wal.fileno())
+                raise
+
+        self._sequence += 1
+        self._records_since_checkpoint += 1
+
+    def _checkpoint_if_needed(self) -> None:
+        if self._records_since_checkpoint < self.CHECKPOINT_INTERVAL:
+            return
+
+        snapshot = deepcopy(self._document)
+        snapshot["_wal_sequence"] = self._sequence
+        self._store.save(snapshot)
+        self._records_since_checkpoint = 0
+        self._wal_path.unlink(missing_ok=True)
+        fsync_directory(self._wal_path.parent)
+
+    def _recover_wal(self, snapshot_sequence: int) -> None:
+        if not self._wal_path.exists():
+            return
+
+        previous_sequence: int | None = None
+        with self._wal_path.open("r+b") as wal:
+            while True:
+                offset = wal.tell()
+                line = wal.readline()
+                if not line:
+                    break
+                if not line.endswith(b"\n"):
+                    wal.truncate(offset)
+                    os.fsync(wal.fileno())
+                    break
+                try:
+                    record = json.loads(line)
+                except (UnicodeError, json.JSONDecodeError) as error:
+                    raise PersistenceCorruptionError(
+                        f"Invalid complete WAL record in {self._wal_path}"
+                    ) from error
+                sequence = record.get("sequence") if isinstance(record, dict) else None
+                if type(sequence) is not int or sequence < 1:
+                    raise PersistenceCorruptionError("invalid WAL sequence")
+                if previous_sequence is None:
+                    if sequence not in (1, snapshot_sequence + 1):
+                        raise PersistenceCorruptionError(
+                            "WAL starts with a sequence gap"
+                        )
+                elif sequence != previous_sequence + 1:
+                    raise PersistenceCorruptionError("WAL contains a sequence gap")
+                previous_sequence = sequence
+                if sequence <= snapshot_sequence:
+                    continue
+                if sequence != self._sequence + 1:
+                    raise PersistenceCorruptionError("WAL does not follow its snapshot")
+                self._apply_wal_record(record)
+                self._sequence = sequence
+                self._records_since_checkpoint += 1
+
+        self._validate_document(self._document)
+
+    def _apply_wal_record(self, record: Any) -> None:
+        operation = record.get("operation")
+        if operation == "apply" and set(record) == {
+            "sequence",
+            "operation",
+            "message_ids",
+            "state_set",
+            "state_delete",
+            "outputs",
+        }:
+            self._replay_apply(record)
+        elif operation == "confirm" and set(record) == {
+            "sequence",
+            "operation",
+            "keys",
+        }:
+            keys = record["keys"]
+            if not isinstance(keys, list) or any(
+                not isinstance(key, list)
+                or len(key) != 2
+                or any(not isinstance(part, str) or not part for part in key)
+                for key in keys
+            ):
+                raise PersistenceCorruptionError("invalid WAL confirmation")
+            confirmed = {tuple(key) for key in keys}
+            self._document["outbox"] = [
+                item
+                for item in self._document["outbox"]
+                if PendingOutput.from_record(item).key not in confirmed
+            ]
+        elif operation == "compact_inbox" and set(record) == {
+            "sequence",
+            "operation",
+            "retained_ids",
+        }:
+            retained = record["retained_ids"]
+            if (
+                not isinstance(retained, list)
+                or any(not isinstance(item, str) or not item for item in retained)
+                or any(item not in self._document["inbox"]["ids"] for item in retained)
+            ):
+                raise PersistenceCorruptionError("invalid WAL inbox compaction")
+            self._document["inbox"]["ids"] = retained
+        else:
+            raise PersistenceCorruptionError("invalid WAL operation")
+
+    def _replay_apply(self, record: dict[str, Any]) -> None:
+        message_ids = record["message_ids"]
+        state_set = record["state_set"]
+        state_delete = record["state_delete"]
+        output_records = record["outputs"]
+        if (
+            not isinstance(message_ids, list)
+            or not message_ids
+            or any(not isinstance(item, str) or not item for item in message_ids)
+            or len(set(message_ids)) != len(message_ids)
+            or not isinstance(state_set, list)
+            or not isinstance(state_delete, list)
+            or not isinstance(output_records, list)
+        ):
+            raise PersistenceCorruptionError("invalid WAL apply operation")
+        for message_id in message_ids:
+            if self.has_applied(message_id):
+                raise PersistenceCorruptionError("WAL reapplies an inbox identity")
+            self._record_inbox(self._document["inbox"], message_id)
+
+        for path in state_delete:
+            self._validate_state_path(path)
+            parent = self._document["state"]
+            for part in path[:-1]:
+                parent = parent.get(part)
+                if not isinstance(parent, dict):
+                    raise PersistenceCorruptionError("invalid WAL state deletion path")
+            parent.pop(path[-1], None)
+        for item in state_set:
+            if not isinstance(item, dict) or set(item) != {"path", "value"}:
+                raise PersistenceCorruptionError("invalid WAL state update")
+            path = item["path"]
+            self._validate_state_path(path)
+            parent = self._document["state"]
+            for part in path[:-1]:
+                child = parent.setdefault(part, {})
+                if not isinstance(child, dict):
+                    raise PersistenceCorruptionError("invalid WAL state update path")
+                parent = child
+            parent[path[-1]] = item["value"]
+        _validate_object_keys(self._document["state"])
+
+        outputs = tuple(PendingOutput.from_record(item) for item in output_records)
+        self._validate_new_outputs(outputs)
+        existing = {
+            PendingOutput.from_record(item).key for item in self._document["outbox"]
+        }
+        for output in outputs:
+            if output.key in existing:
+                raise PersistenceCorruptionError("duplicate output in WAL")
+            self._document["outbox"].append(output.to_record())
+            existing.add(output.key)
+
+    @staticmethod
+    def _validate_state_path(path: Any) -> None:
+        if (
+            not isinstance(path, list)
+            or not path
+            or any(not isinstance(part, str) for part in path)
+        ):
+            raise PersistenceCorruptionError("invalid WAL state path")
 
     @classmethod
     def _record_inbox(cls, inbox: dict[str, Any], message_id: str) -> None:

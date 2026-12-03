@@ -12,7 +12,6 @@ from common.message_protocol.message import (
     ResultMessage,
 )
 from common.persistence import (
-    AtomicJsonStore,
     PersistenceCorruptionError,
     PersistenceLayout,
 )
@@ -121,8 +120,9 @@ class TestQ5ComparatorRecovery(unittest.TestCase):
         )
         controller = self._controller(Mock())
         ack, nack = Mock(), Mock()
-        with patch.object(
-            AtomicJsonStore, "save", side_effect=OSError("commit failed")
+        with patch(
+            "common.persistence.DurableExecutionStore._append_event",
+            side_effect=OSError("commit failed"),
         ):
             with self.assertRaises(OSError):
                 controller.process_message(message, ack, nack)
@@ -165,7 +165,7 @@ class TestQ5ComparatorRecovery(unittest.TestCase):
         messaging.publish.assert_called_once()
         self.assertFalse(path.exists())
 
-    def test_retry_reopens_state_if_commit_raises_after_replacing_it(self):
+    def test_retry_recovers_after_wal_directory_sync_failure(self):
         message = Q5CandidateBatchMessage(
             [{"article_id": "a", "url": "https://a", "word_count": 5}],
             "execution-1",
@@ -178,7 +178,9 @@ class TestQ5ComparatorRecovery(unittest.TestCase):
         ):
             with self.assertRaises(OSError):
                 controller.process_message(message, Mock(), Mock())
-        self.assertTrue(self.layout.state_path(message.execution_id).exists())
+        wal_path = self.layout.state_path(message.execution_id).with_suffix(".wal")
+        self.assertTrue(wal_path.exists())
+        self.assertEqual(b"", wal_path.read_bytes())
 
         ack = Mock()
         controller.process_message(message, ack, Mock())

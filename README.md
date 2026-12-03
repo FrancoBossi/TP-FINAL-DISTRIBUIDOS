@@ -83,7 +83,7 @@ ventana de recepción; RabbitMQ continúa proporcionando la retransmisión físi
 La prueba de la capa común aplica 1.000 mensajes contiguos y verifica que el
 snapshot conserve un único frente y cero IDs individuales. También cubre rangos
 fuera de orden, redelivery, límite de ventana, reinicio y migración del snapshot
-anterior. La suite completa queda en 472 tests.
+anterior. La suite completa queda en 483 tests.
 
 ## Hito 3: tolerancia a fallos
 
@@ -161,7 +161,7 @@ cliente conectado sigue siendo obligatoria.
 | InputBatcher | Confirma conjuntamente inbox, batch parcial y outbox en disco | Recupera entradas aplicadas y salidas pendientes sin perder el batch parcial |
 | Barreras replicadas | Finales observados, final emitido e inbox/outbox se confirman juntos | Recuperación validada por tipo en la matriz exhaustiva y por ventana en pruebas dirigidas |
 | Agregadores y reducers | Q3, Q4 y Q5 persisten sus acumuladores, barreras e inbox/outbox | Recuperación validada punta a punta con comparación contra la referencia |
-| Q5Comparator | Candidatos en JSONL; promedio, finales, completitud e inbox/outbox en snapshot atómico | Consistencia validada con recuperación dirigida, reinicios reales y matriz exhaustiva |
+| Q5Comparator | Candidatos en JSONL; promedio, finales, completitud e inbox/outbox en WAL durable con snapshots periódicos | Consistencia validada con recuperación dirigida, reinicios reales y matriz exhaustiva |
 | Publicación y ACK | El estado y la outbox se persisten antes de publicar; cada salida se retira luego del confirm | Puede haber publicación física repetida, pero mantiene identidad estable y downstream la deduplica |
 | Mensajes | DATA, CONTROL, resultados y finales poseen IDs deterministas; las etapas durables usan inbox/outbox | Preprocessor permanece stateless y se apoya en la deduplicación de la etapa siguiente |
 | ResultSink | Persiste controles, barreras y cierres propios; reenvía resultados con ID determinista | Reinicio validado dentro de ejecuciones punta a punta y con caídas repetidas |
@@ -586,26 +586,32 @@ El sustrato común está implementado en `src/common/persistence.py`. El layout 
 <state_root>/<component>/partition-<partition_id>/executions/<execution_id>/state.json
 ```
 
-El `state.json` contendrá conjuntamente inbox, estado propio y outbox para que una
-transición no quede repartida entre archivos con commits independientes. La
-escritura usa `.state.json.tmp` en el mismo directorio, `flush`, `fsync` del archivo,
-`os.replace` y `fsync` del directorio. Al recuperar, un temporal huérfano se
-descarta como transición no confirmada y se conserva el último `state.json`; un
-archivo confirmado corrupto produce un error visible.
+`state.json` es un snapshot conjunto de inbox, estado propio y outbox; las
+transiciones nuevas se agregan en `state.wal` como registros JSONL secuenciados.
+Cada registro aplica atómicamente la identidad de entrada, el delta recursivo del
+estado y las salidas nuevas, o confirma la eliminación de salidas publicadas. Antes
+de construir el registro se valida recursivamente que todo objeto de estado use
+claves string, de modo que ninguna transición confirmada pueda resultar imposible
+de reproducir como JSON. El registro se sincroniza con `fsync` (y el directorio al
+crear el WAL) antes de actualizar memoria, publicar o enviar ACK. Una redelivery ya
+presente en inbox no agrega otra transición. Las salidas se identifican por
+`(destination, message_id)` y permanecen pendientes hasta el publisher confirm.
 
-Sobre ese archivo ya existe un modelo común de transición durable. Para una entrada
-nueva, `DurableExecutionStore` incorpora su `message_id` a la inbox, reemplaza el
-estado del componente y agrega las salidas a la outbox en un único commit. Una
-reentrega presente en inbox no vuelve a modificar nada. Las salidas se identifican
-por `(destination, message_id)`, permanecen pendientes después de reiniciar y se
-eliminan individualmente solo después del publisher confirm. El mismo mensaje puede
-estar pendiente para varios destinos, como ocurre al propagar un control a todas
-las particiones.
+La recuperación reproduce registros completos posteriores al sequence del snapshot.
+Si el último registro no termina en salto de línea, se trunca desde su inicio y se
+sincroniza el WAL: ese append incompleto no pudo autorizar un ACK. Un registro
+completo pero inválido, un hueco de secuencia o un snapshot corrupto producen un
+error visible. Cada 256 transiciones se escribe un snapshot mediante temporal,
+`flush`, `fsync`, `os.replace` y `fsync` del directorio; el snapshot conserva el
+sequence cubierto. Solo después de que ese reemplazo es durable se elimina el WAL y
+se sincroniza su directorio. Si la caída ocurre antes del borrado, el replay ignora
+las entradas ya cubiertas; si ocurre después, el snapshot ya contiene todos sus
+cambios. Los snapshots previos sin metadata de WAL se migran como sequence cero.
 
 Todos los componentes que conservan estado o participan de una barrera montan un
 volumen nombrado e independiente en `/state`; no comparten estado mutable entre
-particiones. InputBatcher fue la primera integración. Cada artículo confirma conjuntamente su
-inbox y el snapshot del batch parcial; cuando una transición completa un batch o
+particiones. InputBatcher fue la primera integración. Cada artículo que queda en el
+batch abierto se conserva en su journal JSONL propio; cuando una transición completa un batch o
 recibe `INPUT_END`, las salidas quedan en outbox antes de publicarse. Al reiniciar,
 la partición reconstruye el batch y publica lo pendiente sin reaplicar la entrada.
 Después del ACK se compacta la inbox conservando los IDs del batch parcial y el
