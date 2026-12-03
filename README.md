@@ -83,7 +83,7 @@ ventana de recepción; RabbitMQ continúa proporcionando la retransmisión físi
 La prueba de la capa común aplica 1.000 mensajes contiguos y verifica que el
 snapshot conserve un único frente y cero IDs individuales. También cubre rangos
 fuera de orden, redelivery, límite de ventana, reinicio y migración del snapshot
-anterior. La suite completa queda en 472 tests.
+anterior. La suite completa queda en 483 tests.
 
 ## Hito 3: tolerancia a fallos
 
@@ -589,11 +589,13 @@ El sustrato común está implementado en `src/common/persistence.py`. El layout 
 `state.json` es un snapshot conjunto de inbox, estado propio y outbox; las
 transiciones nuevas se agregan en `state.wal` como registros JSONL secuenciados.
 Cada registro aplica atómicamente la identidad de entrada, el delta recursivo del
-estado y las salidas nuevas, o confirma la eliminación de salidas publicadas. El
-registro se sincroniza con `fsync` (y el directorio al crear el WAL) antes de
-actualizar memoria, publicar o enviar ACK. Una redelivery ya presente en inbox no
-agrega otra transición. Las salidas se identifican por `(destination, message_id)`
-y permanecen pendientes hasta el publisher confirm.
+estado y las salidas nuevas, o confirma la eliminación de salidas publicadas. Antes
+de construir el registro se valida recursivamente que todo objeto de estado use
+claves string, de modo que ninguna transición confirmada pueda resultar imposible
+de reproducir como JSON. El registro se sincroniza con `fsync` (y el directorio al
+crear el WAL) antes de actualizar memoria, publicar o enviar ACK. Una redelivery ya
+presente en inbox no agrega otra transición. Las salidas se identifican por
+`(destination, message_id)` y permanecen pendientes hasta el publisher confirm.
 
 La recuperación reproduce registros completos posteriores al sequence del snapshot.
 Si el último registro no termina en salto de línea, se trunca desde su inicio y se

@@ -295,6 +295,7 @@ class DurableExecutionStore:
             )
         if not isinstance(state, Mapping):
             raise ValueError("component state must be a mapping")
+        _validate_object_keys(state)
 
         new_outputs = tuple(outputs)
         self._validate_new_outputs(new_outputs)

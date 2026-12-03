@@ -293,6 +293,19 @@ class DurableExecutionStoreTest(unittest.TestCase):
         self.assertTrue(recovered.has_applied("m1:first"))
         self.assertTrue(recovered.has_applied("m1:second"))
 
+    def test_rejects_non_string_state_keys_before_writing_wal(self):
+        with self.assertRaisesRegex(ValueError, "keys must be strings"):
+            self.store.apply(
+                "m1:input",
+                {"nested": {1: "unrecoverable"}},
+                [self._output()],
+            )
+
+        self.assertFalse(self.path.with_suffix(".wal").exists())
+        self.assertFalse(self.store.has_applied("m1:input"))
+        self.assertEqual({}, self.store.state)
+        self.assertEqual((), self.store.pending_outputs)
+
     def test_wal_append_syncs_file_and_directory_before_return(self):
         events = []
         real_fsync = os.fsync

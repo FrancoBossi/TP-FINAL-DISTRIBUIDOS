@@ -995,24 +995,35 @@ reemplazo atómico. Cada componente/partición tiene un volumen separado; no hay
 estado mutable compartido entre workers. RabbitMQ queda excluido de esta
 persistencia porque el broker no cae en el modelo evaluado.
 
-El sustrato implementado utiliza un único objeto JSON por ejecución en
-`<state_root>/<component>/partition-<id>/executions/<execution_id>/state.json`.
-Inbox, estado del componente y outbox comparten ese objeto para que una
-transición lógica tenga un único punto de commit. La escritura se realiza sobre
-`.state.json.tmp` en el mismo directorio, seguida por `flush`, `fsync` del archivo,
-`os.replace` y `fsync` del directorio. Un temporal encontrado al recuperar se
-interpreta como una transición que no alcanzó el reemplazo y se descarta; el último
-estado confirmado se conserva. En cambio, un `state.json` corrupto genera un error
-explícito para evitar continuar desde un estado parcial o inventado.
+El sustrato implementado mantiene por ejecución un snapshot en
+`<state_root>/<component>/partition-<id>/executions/<execution_id>/state.json` y
+un journal incremental `state.wal`. Inbox, estado del componente y outbox se
+confirman juntos en cada registro WAL, que constituye el punto de commit de la
+transición. `state.json` se genera periódicamente como checkpoint mediante un
+temporal en el mismo directorio, `flush`, `fsync`, `os.replace` y `fsync` del
+directorio. Un temporal huérfano se descarta y un snapshot confirmado corrupto
+genera un error explícito para evitar continuar desde estado parcial o inventado.
 
-La capa común incluye también la transición `inbox + state + outbox`. Una entrada
-nueva y todas sus salidas se confirman en el mismo reemplazo atómico; una entrada
-cuyo `message_id` ya figura en inbox no vuelve a mutar el estado. Cada salida
-pendiente conserva destino, cuerpo serializado e identidad, y su clave durable es
-`(destination, message_id)` para soportar el envío del mismo control a varias
-particiones. Un publisher confirm permite retirar solamente esa salida. Si el
-proceso reinicia antes, la salida se recupera y se publica nuevamente con la misma
-identidad.
+Una entrada nueva, su delta de estado y todas sus salidas se confirman en el mismo
+registro WAL; una entrada cuyo `message_id` ya figura en inbox no vuelve a mutar el
+estado. Cada salida pendiente conserva destino, cuerpo serializado e identidad, y
+su clave durable es `(destination, message_id)` para soportar el envío del mismo
+control a varias particiones. Un publisher confirm registra incrementalmente su
+retiro. Si el proceso reinicia antes, la salida se recupera y se publica nuevamente
+con la misma identidad.
+
+#### Correcciones posteriores a la devolución preliminar
+
+Las tres observaciones se resolvieron sobre el mismo protocolo durable:
+
+1. **Inbox acotada:** los DATA usan streams y rangos secuenciales `m2`; cada inbox
+   conserva un frente acumulativo y una ventana fija, no el historial completo.
+2. **Candidate buffer de Q5 atómico:** el JSONL se sincroniza antes del commit y su
+   offset confirmado forma parte de la misma transición que inbox, estado y outbox;
+   los reintentos deduplican y la recuperación trunca cualquier cola no confirmada.
+3. **Persistencia incremental:** las transiciones se agregan a `state.wal` con
+   `fsync` antes del ACK y `state.json` queda como checkpoint periódico que permite
+   borrar de forma segura el WAL ya cubierto.
 
 La inbox no conserva el historial completo de DATA. Siguiendo el ACK acumulativo y
 la ventana de recepción de TCP, por cada stream `m2` persiste `through`, el extremo
@@ -1041,12 +1052,15 @@ descarta el efecto duplicado. La confirmación del lote evita un registro y un
 `DurableExecutionStore` registra en `state.wal` cada aplicación de entrada como
 una transacción secuenciada: IDs de inbox, delta recursivo del estado y nuevas
 salidas de outbox. Las confirmaciones de publicación y las compactaciones de inbox
-también son registros incrementales. Cada registro completo termina en salto de
-línea y se sincroniza con `fsync` antes de modificar el estado en memoria, publicar
-o permitir el ACK; al crear el WAL se sincroniza además su directorio. La
-recuperación reproduce las secuencias posteriores al último snapshot. Un tail sin
-salto de línea se trunca desde el comienzo y se sincroniza; un registro completo
-inválido o una discontinuidad de secuencia se reporta como corrupción.
+también son registros incrementales. Antes del append se valida recursivamente que
+las claves del estado sean strings, requisito de los objetos JSON; una transición
+no serializable se rechaza sin modificar inbox, estado, outbox ni WAL y, por lo
+tanto, nunca habilita un ACK. Cada registro completo termina en salto de línea y se
+sincroniza con `fsync` antes de modificar el estado en memoria, publicar o permitir
+el ACK; al crear el WAL se sincroniza además su directorio. La recuperación
+reproduce las secuencias posteriores al último snapshot. Un tail sin salto de línea
+se trunca desde el comienzo y se sincroniza; un registro completo inválido o una
+discontinuidad de secuencia se reporta como corrupción.
 
 Cada 256 transiciones se escribe un snapshot del estado compuesto mediante
 temporal, `flush`, `fsync`, reemplazo atómico y `fsync` del directorio. El snapshot
@@ -1237,7 +1251,7 @@ salida comprometida antes de publicarse y un fan-out de Q5 confirmado solamente 
 uno de sus destinos. En todos los casos el reinicio drena la outbox sin volver a
 aplicar la entrada. El cliente prueba también la deduplicación por `result_id`.
 
-La suite completa contiene 472 tests, y la configuración de Compose, lint, formato
+La suite completa contiene 483 tests, y la configuración de Compose, lint, formato
 y `git diff --check` son válidos. Se validó la recuperación de datos punta a punta:
 durante una ejecución de 300 artículos se enviaron `SIGKILL` simultáneos a todas las
 réplicas del pipeline y a ResultSink, dejando Gateway y RabbitMQ activos. Después
@@ -1472,7 +1486,7 @@ Se descartó mantener JSON en ambos tramos porque eso obligaba al cliente a cons
 
 ### 22.2 Evidencia disponible al corte
 
-- La suite local completa contiene 472 tests.
+- La suite local completa contiene 483 tests.
 - Las pruebas de tolerancia reconstruyen estado durable de InputBatcher, QueryRouter,
   Q3WordAggregator, Q5AverageReducer y ResultSink; incluyen caída antes de publicar,
   barrera incompleta, fan-out parcialmente confirmado y redelivery al cliente.
